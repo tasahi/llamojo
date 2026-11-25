@@ -31,3 +31,15 @@ from .mmproj import (
     Gemma4AudioMmproj,
     gemma4_audio_load_mmproj,
 )
+from .conformer import (
+    Gemma4AudioEmbeddings,
+    gemma4_clippable_matmul,
+    gemma4_sinusoidal_rpe,
+    gemma4_audio_encode,
+)
+from .conformer import (
+    Gemma4AudioEmbeddings,
+    gemma4_clippable_matmul,
+    gemma4_sinusoidal_rpe,
+    gemma4_audio_encode,
+)

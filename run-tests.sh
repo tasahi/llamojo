@@ -25,6 +25,7 @@ TESTS=(
     "tests/test_whisper_phase5.mojo"
     "tests/test_gemma4_audio_phase1.mojo"
     "tests/test_gemma4_audio_phase2.mojo"
+    "tests/test_gemma4_audio_phase3.mojo"
 )
 
 echo "============================================================"

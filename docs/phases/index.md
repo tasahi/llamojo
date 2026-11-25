@@ -32,6 +32,7 @@ entries:
   - gemma4_audio_transcription_plan.md
   - gemma4_audio_phase1_implementation.md
   - gemma4_audio_phase2_implementation.md
+  - gemma4_audio_phase3_implementation.md
   - phase1_ministral3_implementation_report.md
   - phase2_ministral3_implementation_report.md
   - phase3_ministral3_implementation_report.md
@@ -118,6 +119,7 @@ Adding native pure-Mojo audio transcription (ASR), speech translation, and speec
 | [**Gemma 4 E2B Audio Transcription Plan**](./gemma4_audio_transcription_plan.md) | `howto` | Active | Master 6-phase engineering blueprint for `gemma4a` audio preprocessing, Conformer encoding, and multimodal PLE decoding. |
 | [**Gemma 4 Audio: Phase 1**](./gemma4_audio_phase1_implementation.md) | `reference` | Completed | Pure-Mojo `gemma4a` DSP frontend: 320-sample periodic Hann window, 512-pt radix-2 FFT, 128-bin HTK Mel filterbank, semicausal padding, and 30s chunking. |
 | [**Gemma 4 Audio: Phase 2**](./gemma4_audio_phase2_implementation.md) | `reference` | Completed | Pure-Mojo `mmproj` GGUF loader, swapped `conv_norm`/`norm_conv` binding, hardcoded `1e-6` eps, and `ClippableLinear` F32/F16/BF16 scalar clamp registry. |
+| [**Gemma 4 Audio: Phase 3**](./gemma4_audio_phase3_implementation.md) | `reference` | Completed | Pure-Mojo USM Conformer encoder: 2x stride-2 Conv2D subsampling, `ClippableLinear`, chunked causal RPE attention (softcap `50.0`), causal depthwise Conv1D, and multimodal projection. |
 
 ---
 
