@@ -21,3 +21,13 @@ from .frontend import (
     gemma4_audio_preprocess,
     gemma4_audio_preprocess_wav,
 )
+from .mmproj import (
+    GEMMA4_AUDIO_FLT_MAX,
+    GEMMA4_AUDIO_NORM_EPS,
+    Gemma4AudioClampInfo,
+    Gemma4AudioTensor,
+    Gemma4AudioConfig,
+    Gemma4AudioLayerWeights,
+    Gemma4AudioMmproj,
+    gemma4_audio_load_mmproj,
+)
