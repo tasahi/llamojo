@@ -58,6 +58,7 @@ from .backend import (
     LayerWeights,
     forward_layer_dense,
     forward_gemma4_single_token,
+    forward_gemma4_single_embd,
     apply_logit_softcapping,
     rms_norm,
     dot_quant_row,
@@ -626,41 +627,74 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     var workers = ctx[].pool.workers
 
     if cfg.arch == "gemma4":
+        var has_embd = Int(batch.embd) != 0
         for tok_idx in range(n_tokens):
-            var token = batch.token[unsafe_offset=tok_idx]
             var pos = Int(batch.pos[unsafe_offset=tok_idx])
 
-            # Dedicated Gemma 4 forward execution pipeline
-            forward_gemma4_single_token(
-                token,
-                pos,
-                cfg,
-                model[].token_embd,
-                model[].token_embd_type,
-                model[].per_layer_token_embd,
-                model[].per_layer_token_embd_type,
-                model[].per_layer_model_proj,
-                model[].per_layer_model_proj_type,
-                model[].per_layer_proj_norm,
-                model[].layers.unsafe_ptr(),
-                ctx[].kv_cache.k_f32,
-                ctx[].kv_cache.v_f32,
-                ctx[].max_ctx,
-                ctx[].x,
-                ctx[].xb,
-                ctx[].xb2,
-                ctx[].hb,
-                ctx[].hb2,
-                ctx[].q,
-                ctx[].k_buf,
-                ctx[].v_buf,
-                ctx[].att_buf,
-                ctx[].ple_buf,
-                ctx[].ple_tok_buf,
-                ctx[].ple_proj_buf,
-                ctx[].gate_buf,
-                ctx[].proj_buf,
-            )
+            # Dedicated Gemma 4 forward execution pipeline (supports both token IDs and batch.embd)
+            if has_embd:
+                forward_gemma4_single_embd(
+                    batch.embd.unsafe_offset(tok_idx * dim),
+                    pos,
+                    cfg,
+                    model[].token_embd,
+                    model[].token_embd_type,
+                    model[].per_layer_token_embd,
+                    model[].per_layer_token_embd_type,
+                    model[].per_layer_model_proj,
+                    model[].per_layer_model_proj_type,
+                    model[].per_layer_proj_norm,
+                    model[].layers.unsafe_ptr(),
+                    ctx[].kv_cache.k_f32,
+                    ctx[].kv_cache.v_f32,
+                    ctx[].max_ctx,
+                    ctx[].x,
+                    ctx[].xb,
+                    ctx[].xb2,
+                    ctx[].hb,
+                    ctx[].hb2,
+                    ctx[].q,
+                    ctx[].k_buf,
+                    ctx[].v_buf,
+                    ctx[].att_buf,
+                    ctx[].ple_buf,
+                    ctx[].ple_tok_buf,
+                    ctx[].ple_proj_buf,
+                    ctx[].gate_buf,
+                    ctx[].proj_buf,
+                )
+            else:
+                var token = batch.token[unsafe_offset=tok_idx]
+                forward_gemma4_single_token(
+                    token,
+                    pos,
+                    cfg,
+                    model[].token_embd,
+                    model[].token_embd_type,
+                    model[].per_layer_token_embd,
+                    model[].per_layer_token_embd_type,
+                    model[].per_layer_model_proj,
+                    model[].per_layer_model_proj_type,
+                    model[].per_layer_proj_norm,
+                    model[].layers.unsafe_ptr(),
+                    ctx[].kv_cache.k_f32,
+                    ctx[].kv_cache.v_f32,
+                    ctx[].max_ctx,
+                    ctx[].x,
+                    ctx[].xb,
+                    ctx[].xb2,
+                    ctx[].hb,
+                    ctx[].hb2,
+                    ctx[].q,
+                    ctx[].k_buf,
+                    ctx[].v_buf,
+                    ctx[].att_buf,
+                    ctx[].ple_buf,
+                    ctx[].ple_tok_buf,
+                    ctx[].ple_proj_buf,
+                    ctx[].gate_buf,
+                    ctx[].proj_buf,
+                )
 
             # Gemma 4 Final Output Norm + Tied LM-Head + Softcapping
             if batch.logits[unsafe_offset=tok_idx] != 0:

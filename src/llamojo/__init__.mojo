@@ -123,6 +123,7 @@ from .backend import (
     forward_layer_dense,
     is_gemma4_swa_layer,
     forward_gemma4_single_token,
+    forward_gemma4_single_embd,
 )
 from .vocab import (
     VOCAB_TYPE_NONE,

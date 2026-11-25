@@ -101,6 +101,7 @@ from .models import (
 from .gemma4 import (
     is_gemma4_swa_layer,
     forward_gemma4_single_token,
+    forward_gemma4_single_embd,
 )
 from .moe import (
     MoEExpertWeights,

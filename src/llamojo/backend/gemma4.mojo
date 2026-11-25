@@ -26,6 +26,7 @@ from ..types import (
     GGMLType,
     ggml_type_size,
     ggml_block_size,
+    null_ptr,
 )
 
 comptime FloatPtr = Pointer[Float32, MutUntrackedOrigin]
@@ -83,36 +84,43 @@ def forward_gemma4_single_token(
         ple_proj_buf: FloatPtr,
         gate_buf: FloatPtr,
         proj_buf: FloatPtr,
+        input_embd: FloatPtr = null_ptr[Float32](),
     ):
-    """ Execute pure-Mojo forward pass for a single token in Gemma 4."""
+    """ Execute pure-Mojo forward pass for a single token or soft multimodal embedding in Gemma 4."""
     var dim = cfg.hidden_dim
     var ple_dim = cfg.ple_dim if cfg.ple_dim > 0 else 256
     var n_layers = cfg.n_layers
     var ple_total = n_layers * ple_dim
     var eps = cfg.norm_eps
+    var is_embd_input = Int(input_embd) != 0
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Step 1: Input Token Embedding & Scaling
+    # Step 1: Input Embedding & Scaling (skip sqrt(dim) scaling for raw embd)
     # ─────────────────────────────────────────────────────────────────────────
-    var blk_sz_emb = Int(ggml_block_size(token_embd_type))
-    var type_sz_emb = Int(ggml_type_size(token_embd_type))
-    var bpr_emb = (dim // blk_sz_emb) * type_sz_emb
-    var row_ptr = token_embd.unsafe_offset(Int(token) * bpr_emb)
-    dequantize_row(token_embd_type, row_ptr, x, dim)
+    if is_embd_input:
+        unsafe_memcpy(dest=x, src=input_embd, count=dim)
+    else:
+        var blk_sz_emb = Int(ggml_block_size(token_embd_type))
+        var type_sz_emb = Int(ggml_type_size(token_embd_type))
+        var bpr_emb = (dim // blk_sz_emb) * type_sz_emb
+        var row_ptr = token_embd.unsafe_offset(Int(token) * bpr_emb)
+        dequantize_row(token_embd_type, row_ptr, x, dim)
 
-    var embd_scale = sqrt(Float32(dim))
-    for i in range(dim):
-        x[unsafe_offset=i] *= embd_scale
+        var embd_scale = sqrt(Float32(dim))
+        for i in range(dim):
+            x[unsafe_offset=i] *= embd_scale
 
     # ─────────────────────────────────────────────────────────────────────────
     # Step 2: Dual-Stream Per-Layer Embeddings (PLE)
     # ─────────────────────────────────────────────────────────────────────────
     if Int(per_layer_token_embd) != 0 and Int(per_layer_model_proj) != 0:
-        # 2a. Token identity lookup: per_layer_token_embd[token] -> ple_tok_buf
+        # 2a. Token identity lookup: multimodal embedding path uses pad_token_id = 0
+        #     matching llama.cpp src/models/gemma4.cpp:493-504
+        var ple_token = 0 if is_embd_input else Int(token)
         var blk_sz_ple = Int(ggml_block_size(per_layer_token_embd_type))
         var type_sz_ple = Int(ggml_type_size(per_layer_token_embd_type))
         var bpr_ple = (ple_total // blk_sz_ple) * type_sz_ple
-        var ple_row_ptr = per_layer_token_embd.unsafe_offset(Int(token) * bpr_ple)
+        var ple_row_ptr = per_layer_token_embd.unsafe_offset(ple_token * bpr_ple)
         dequantize_row(per_layer_token_embd_type, ple_row_ptr, ple_tok_buf, ple_total)
 
         var tok_embd_scale = sqrt(Float32(ple_dim)) # sqrt(256) = 16.0
@@ -283,3 +291,67 @@ def forward_gemma4_single_token(
         if lw.layer_output_scale != 1.0:
             for i in range(dim):
                 x[unsafe_offset=i] *= lw.layer_output_scale
+
+
+def forward_gemma4_single_embd(
+        embd: FloatPtr,
+        pos: Int,
+        cfg: ModelConfig,
+        token_embd: BytePtr,
+        token_embd_type: UInt32,
+        per_layer_token_embd: BytePtr,
+        per_layer_token_embd_type: UInt32,
+        per_layer_model_proj: BytePtr,
+        per_layer_model_proj_type: UInt32,
+        per_layer_proj_norm: FloatPtr,
+        layers: Pointer[LayerWeights, MutUntrackedOrigin],
+        k_cache: FloatPtr,
+        v_cache: FloatPtr,
+        max_ctx: Int,
+        x: FloatPtr,
+        xb: FloatPtr,
+        xb2: FloatPtr,
+        hb: FloatPtr,
+        hb2: FloatPtr,
+        q: FloatPtr,
+        k_buf: FloatPtr,
+        v_buf: FloatPtr,
+        att_buf: FloatPtr,
+        ple_buf: FloatPtr,
+        ple_tok_buf: FloatPtr,
+        ple_proj_buf: FloatPtr,
+        gate_buf: FloatPtr,
+        proj_buf: FloatPtr,
+    ):
+    """ Execute pure-Mojo Gemma 4 forward pass for a pre-projected soft multimodal embedding `embd[dim]`."""
+    forward_gemma4_single_token(
+        Int32(0),
+        pos,
+        cfg,
+        token_embd,
+        token_embd_type,
+        per_layer_token_embd,
+        per_layer_token_embd_type,
+        per_layer_model_proj,
+        per_layer_model_proj_type,
+        per_layer_proj_norm,
+        layers,
+        k_cache,
+        v_cache,
+        max_ctx,
+        x,
+        xb,
+        xb2,
+        hb,
+        hb2,
+        q,
+        k_buf,
+        v_buf,
+        att_buf,
+        ple_buf,
+        ple_tok_buf,
+        ple_proj_buf,
+        gate_buf,
+        proj_buf,
+        input_embd=embd,
+    )
