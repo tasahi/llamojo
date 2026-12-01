@@ -220,6 +220,45 @@ def _merge_spm_symbols(
         curr = symbols[curr].next
 
 
+def tokenize_metaspace_bpe(
+        vocab: llama_vocab_p,
+        text: String,
+    ) -> List[llama_token]:
+    """ Hugging Face `Replace(" ", "▁")` + `Metaspace(prepend_scheme="always", split=True)` + BPE.
+
+    This is the pipeline of the mmBERT tokenizer.json: spaces become "▁", a "▁" is prepended
+    when the span does not already start with one (`add_space_prefix`), the span is cut before
+    every "▁" and merge-rank BPE runs inside each word; unmapped symbols fall back to
+    `<0xXX>` bytes. Each call handles one span between added tokens, as the HF tokenizer does.
+    """
+    var tokens = List[llama_token]()
+    if Int(vocab) == 0 or text.byte_length() == 0:
+        return tokens^
+    # A span that already starts with a space (or a literal marker) gets no extra prefix.
+    var t_ptr = text.unsafe_ptr()
+    var t_len = text.byte_length()
+    var has_marker = t_ptr[unsafe_offset=0] == 32 or (
+        t_len >= 3 and t_ptr[unsafe_offset=0] == 0xE2 and t_ptr[unsafe_offset=1] == 0x96 and t_ptr[unsafe_offset=2] == 0x81
+    )
+    var norm_text = normalize_spm_spaces(text, vocab[].add_space_prefix and not has_marker)
+    var n = norm_text.byte_length()
+    var p = norm_text.unsafe_ptr()
+    var use_merge_ranks = len(vocab[].merge_ranks) > 0
+    var w_start = 0
+    var i = 0
+    while i <= n:
+        var boundary = i == n
+        if not boundary and i > w_start and i + 2 < n and p[unsafe_offset=i] == 0xE2 and p[unsafe_offset=i + 1] == 0x96 and p[unsafe_offset=i + 2] == 0x81:
+            boundary = True
+        if boundary and i > w_start:
+            var word = String(norm_text[byte=w_start:i])
+            var symbols = _split_utf8_symbols(word)
+            _merge_spm_symbols(vocab, symbols, use_merge_ranks, tokens)
+            w_start = i
+        i += 1
+    return tokens^
+
+
 def tokenize_gemma_bpe(
         vocab: llama_vocab_p,
         text: String,
@@ -228,6 +267,8 @@ def tokenize_gemma_bpe(
     var tokens = List[llama_token]()
     if Int(vocab) == 0 or text.byte_length() == 0:
         return tokens^
+    if vocab[].metaspace_split:
+        return tokenize_metaspace_bpe(vocab, text)
 
     var norm_text = normalize_spm_spaces(text, vocab[].add_space_prefix)
     if norm_text.byte_length() == 0:

@@ -33,13 +33,26 @@ from .mmproj import (
 )
 from .conformer import (
     Gemma4AudioEmbeddings,
+    Gemma4AudioEncoderArena,
     gemma4_clippable_matmul,
     gemma4_sinusoidal_rpe,
+    gemma4_audio_encode_with_arena,
     gemma4_audio_encode,
 )
-from .conformer import (
-    Gemma4AudioEmbeddings,
-    gemma4_clippable_matmul,
-    gemma4_sinusoidal_rpe,
-    gemma4_audio_encode,
+from .transcribe import (
+    GEMMA4_AUDIO_TOK_PAD,
+    GEMMA4_AUDIO_TOK_EOS,
+    GEMMA4_AUDIO_TOK_BOS,
+    GEMMA4_AUDIO_TOK_EOT,
+    GEMMA4_AUDIO_TOK_BOA,
+    GEMMA4_AUDIO_TOK_AUDIO,
+    GEMMA4_AUDIO_TOK_EOA,
+    Gemma4AudioTranscribeParams,
+    Gemma4AudioContext,
+    gemma4_audio_default_prompt,
+    gemma4_audio_init_from_file,
+    gemma4_audio_encode_pcm,
+    gemma4_audio_transcribe_chunk,
+    gemma4_audio_transcribe_pcm,
+    gemma4_audio_transcribe_wav,
 )

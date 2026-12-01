@@ -9,6 +9,15 @@ timestamp: 2026-11-05T00:00:00Z
 
 # Implementation Plan: ModernBERT & Laya Inference Engine in llamojo
 
+> [!NOTE]
+> **Status 2026-12-01.** The published `laya-multilingual` checkpoint runs end to end with
+> PyTorch parity, but not as planned below: the real model marks options with `<mask>` (no
+> `<opt_k>` tokens), its head is `type_emb` + two PyTorch encoder layers + `scorer` + `act_head`,
+> and the weights are read from `model.safetensors`. llamojo provides the tokenizer
+> (`tokenizer.ggml.pre = "metaspace"`, `python/llamojo/convert_laya_vocab.py`) and the prompt
+> (`src/llamojo/laya_prompt.mojo`); the encoder and head live in ggojo. See
+> `ggojo/docs/laya_multilingual_inference.md`.
+
 ## 1. Executive Summary
 
 This document outlines the detailed architectural design and implementation subphases for adding **ModernBERT bidirectional encoder inference** and the **Laya System 1 decision engine** to the **`llamojo`** project (`/mnt/c/Documents/Mojo/llamojo`).

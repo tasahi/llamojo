@@ -85,6 +85,12 @@ from llamojo import (
     whisper_full_get_segment_text as _whisper_full_get_segment_text,
     whisper_full_get_segment_t0 as _whisper_full_get_segment_t0,
     whisper_full_get_segment_t1 as _whisper_full_get_segment_t1,
+    Gemma4AudioContext,
+    Gemma4AudioTranscribeParams,
+    Gemma4AudioEmbeddings,
+    gemma4_audio_init_from_file as _gemma4_audio_init_from_file,
+    gemma4_audio_encode_pcm as _gemma4_audio_encode_pcm,
+    gemma4_audio_transcribe_wav as _gemma4_audio_transcribe_wav,
     load_wav_file as _load_wav_file,
     null_ptr,
 )
@@ -886,4 +892,103 @@ def llamojo_timestral_impute(
         return 0
     except:
         return -1
+
+
+# ─── Gemma 4 E2B Audio (`gemma4a`) C-ABI Exports ─────────────────────────────
+
+comptime gemma4_audio_context_p = Pointer[Gemma4AudioContext, MutUntrackedOrigin]
+
+@export
+def gemma4_audio_init_from_file(
+        model_path_cstr: BytePtr,
+        mmproj_path_cstr: BytePtr,
+        n_ctx: Int32 = 2048,
+        n_threads: Int32 = 0,
+    ) abi("c") -> gemma4_audio_context_p:
+    """ Initialize a Gemma 4 E2B audio transcription context from text GGUF + mmproj GGUF."""
+    if Int(model_path_cstr) == 0 or Int(mmproj_path_cstr) == 0:
+        return null_ptr[Gemma4AudioContext]()
+    var model_path = _cstr_to_string(model_path_cstr)
+    var mmproj_path = _cstr_to_string(mmproj_path_cstr)
+    try:
+        var gctx = _gemma4_audio_init_from_file(model_path, mmproj_path, Int(n_ctx), Int(n_threads))
+        var handle = unsafe_alloc[Gemma4AudioContext](1)
+        handle.unsafe_write(gctx^)
+        return handle
+    except:
+        return null_ptr[Gemma4AudioContext]()
+
+@export
+def gemma4_audio_free(ctx: gemma4_audio_context_p) abi("c"):
+    """ Free a Gemma 4 E2B audio transcription context."""
+    if Int(ctx) != 0:
+        ctx[].free()
+        ctx.unsafe_deinit_pointee()
+        ctx.unsafe_free()
+
+@export
+def gemma4_audio_encode_wav(
+        ctx: gemma4_audio_context_p,
+        wav_path_cstr: BytePtr,
+        out_embd: FloatPtr,
+        max_floats: Int32,
+    ) abi("c") -> Int32:
+    """ Encode a 16 kHz `.wav` file into `out_embd` (`[n_tokens, proj_dim]`). Returns `n_tokens` or `< 0`."""
+    if Int(ctx) == 0 or Int(wav_path_cstr) == 0 or Int(out_embd) == 0:
+        return -1
+    var wav_path = _cstr_to_string(wav_path_cstr)
+    try:
+        var pcm = _load_wav_file(wav_path)
+        var n_samples = len(pcm)
+        if n_samples == 0:
+            return -2
+        var pcm_ptr = FloatPtr(unsafe_from_address=Int(pcm.unsafe_ptr()))
+        var emb = Gemma4AudioEmbeddings()
+        if not _gemma4_audio_encode_pcm(ctx[], pcm_ptr, n_samples, emb):
+            emb.free()
+            return -3
+        var needed = emb.n_tokens * emb.dim
+        if needed > Int(max_floats):
+            emb.free()
+            return -Int32(needed)
+        unsafe_memcpy(dest=out_embd, src=emb.data, count=needed)
+        var n_tok = Int32(emb.n_tokens)
+        emb.free()
+        return n_tok
+    except:
+        return -4
+
+@export
+def gemma4_audio_transcribe_wav(
+        ctx: gemma4_audio_context_p,
+        wav_path_cstr: BytePtr,
+        prompt_cstr: BytePtr,
+        language_cstr: BytePtr,
+        max_tokens: Int32,
+        out_buf: BytePtr,
+        out_buf_size: Int32,
+    ) abi("c") -> Int32:
+    """ Transcribe a 16 kHz `.wav` file into null-terminated UTF-8 `out_buf`. Returns byte length or `< 0`."""
+    if Int(ctx) == 0 or Int(wav_path_cstr) == 0 or Int(out_buf) == 0 or out_buf_size <= 0:
+        return -1
+    var wav_path = _cstr_to_string(wav_path_cstr)
+    var params = Gemma4AudioTranscribeParams()
+    if Int(prompt_cstr) != 0:
+        params.prompt = _cstr_to_string(prompt_cstr)
+    if Int(language_cstr) != 0:
+        params.language = _cstr_to_string(language_cstr)
+    if max_tokens > 0:
+        params.max_new_tokens = Int(max_tokens)
+    try:
+        var txt = _gemma4_audio_transcribe_wav(ctx[], wav_path, params)
+        var bytes = txt.as_bytes()
+        var blen = len(bytes)
+        if blen + 1 > Int(out_buf_size):
+            return -Int32(blen + 1)
+        for i in range(blen):
+            out_buf[unsafe_offset=i] = bytes[i]
+        out_buf[unsafe_offset=blen] = 0
+        return Int32(blen)
+    except:
+        return -2
 

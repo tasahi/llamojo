@@ -20,6 +20,7 @@ from .hf_compat import (
     LlamojoTokenizer,
 )
 from .whisper import Whisper, WhisperSegmentResult
+from .gemma4_audio import Gemma4AudioTranscriber
 from .timestral import Timestral, Forecast
 from ._views import TensorView
 from .safetensors import SafetensorsFile, load_safetensors_dir, save_safetensors
@@ -33,6 +34,7 @@ __all__ = [
     "CausalLMOutput",
     "Whisper",
     "WhisperSegmentResult",
+    "Gemma4AudioTranscriber",
     "Timestral",
     "Forecast",
     "TensorView",

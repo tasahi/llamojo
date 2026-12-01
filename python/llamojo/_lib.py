@@ -326,6 +326,38 @@ def get_lib() -> ctypes.CDLL:
         lib.whisper_full_get_segment_text.argtypes = [ctypes.c_void_p, ctypes.c_int32]
         lib.whisper_full_get_segment_text.restype = ctypes.c_char_p
 
+    # Gemma 4 E2B Audio (`gemma4a`) C-ABI exports
+    if hasattr(lib, "gemma4_audio_init_from_file"):
+        lib.gemma4_audio_init_from_file.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ]
+        lib.gemma4_audio_init_from_file.restype = ctypes.c_void_p
+
+        lib.gemma4_audio_free.argtypes = [ctypes.c_void_p]
+        lib.gemma4_audio_free.restype = None
+
+        lib.gemma4_audio_encode_wav.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int32,
+        ]
+        lib.gemma4_audio_encode_wav.restype = ctypes.c_int32
+
+        lib.gemma4_audio_transcribe_wav.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_int32,
+            ctypes.c_char_p,
+            ctypes.c_int32,
+        ]
+        lib.gemma4_audio_transcribe_wav.restype = ctypes.c_int32
+
     lib.llama_backend_init()
     _lib = lib
     return _lib

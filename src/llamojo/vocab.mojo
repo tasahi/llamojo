@@ -50,6 +50,7 @@ struct llama_vocab(Movable):
     var add_bos: Bool
     var add_eos: Bool
     var add_space_prefix: Bool
+    var metaspace_split: Bool  # HF Metaspace(split=True): BPE runs per "▁"-prefixed word (mmBERT)
     var bos_id: llama_token
     var eos_id: llama_token
     var eot_id: llama_token
@@ -70,6 +71,7 @@ struct llama_vocab(Movable):
         self.add_bos = True
         self.add_eos = False
         self.add_space_prefix = True
+        self.metaspace_split = False
         self.bos_id = 1
         self.eos_id = 2
         self.eot_id = -1
@@ -153,6 +155,11 @@ struct llama_vocab(Movable):
         ):
             default_space_prefix = False
         self.add_space_prefix = gguf.get_bool("tokenizer.ggml.add_space_prefix", default_space_prefix)
+        # Hugging Face `Metaspace(prepend_scheme="always", split=True)` pre-tokenizer (mmBERT /
+        # Gemma-2 tokenizer.json): prefix "▁" when missing, split before every "▁" and run
+        # BPE inside each word. Opt-in through the GGUF key so other Gemma vocabularies keep
+        # their whole-span merging.
+        self.metaspace_split = gguf.get_string("tokenizer.ggml.pre", "") == "metaspace"
 
         var default_add_eos = False
         if (

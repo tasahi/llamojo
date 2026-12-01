@@ -514,7 +514,7 @@ def _write_synthetic_gemma4_gguf(path: String) raises:
 
 def test_gemma4_mixed_prefill_llama_decode() raises:
     print("Testing mixed text + batch.embd prefill through llama_decode...")
-    var path = String("tests/.tmp_gemma4_phase4.gguf")
+    var path = String("models/llamojo_p4_gemma4.gguf")
     _write_synthetic_gemma4_gguf(path)
 
     llama_backend_init()
