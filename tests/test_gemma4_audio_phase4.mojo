@@ -190,6 +190,15 @@ def test_gemma4_embd_vs_token0_and_ple_pad() raises:
     layers[0].inp_gate = inp_gate.unsafe_bitcast[UInt8]()
     layers[0].proj = proj.unsafe_bitcast[UInt8]()
     layers[0].post_norm = post_norm
+    # Per-layer plan (normally filled from the GGUF by gemma4_apply_layer_plan)
+    layers[0].g4_is_swa = True
+    layers[0].g4_n_heads = 1
+    layers[0].g4_n_kv_heads = 1
+    layers[0].g4_head_dim = 256
+    layers[0].g4_ffn_dim = ffn
+    layers[0].g4_rope_theta = 10000.0
+    layers[0].g4_n_rot = 256
+    layers[0].g4_kv_layer = 0
 
     var k_cache = unsafe_alloc[Float32](max_ctx * 512)
     var v_cache = unsafe_alloc[Float32](max_ctx * 512)

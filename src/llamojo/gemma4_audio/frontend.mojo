@@ -9,7 +9,7 @@ feature extraction pipeline:
 - `GEMMA4_AUDIO_HOP_LENGTH = 160` (10 ms step)
 - `GEMMA4_AUDIO_PAD_LEFT = 160` (semicausal left zero-padding)
 - `GEMMA4_AUDIO_CHUNK_SAMPLES = 480000` (30-second chunks -> 2,999 frames -> 750 tokens)
-- Magnitude spectrum (`|X|`) + natural logarithm (`ln(max(mel, 0.001))`)
+- Magnitude spectrum (`|X|`) + natural logarithm (`ln(mel + 0.001)`, as HF `Gemma4AudioFeatureExtractor`)
 """
 
 from std.collections import List
@@ -354,7 +354,7 @@ def gemma4_audio_chunk_mel(
                 var im = fft_out[unsafe_offset=2 * j + 1]
                 fft_out[unsafe_offset=j] = sqrt(re * re + im * im)
 
-            # HTK Mel filterbank projection + ln(max(sum, 0.001))
+            # HTK Mel filterbank projection + ln(sum + 0.001)
             for m in range(n_mel):
                 var f_row = filters.unsafe_offset(m * n_fft_bins)
                 var sum_val: Float64 = 0.0
@@ -371,9 +371,8 @@ def gemma4_audio_chunk_mel(
                     sum_val += Float64(fft_out[unsafe_offset=k] * f_row[unsafe_offset=k])
                     k += 1
 
-                if sum_val < GEMMA4_AUDIO_MEL_FLOOR:
-                    sum_val = GEMMA4_AUDIO_MEL_FLOOR
-                mel_out_ptr[unsafe_offset=m * pt_frames + i] = Float32(log(sum_val))
+                # HF Gemma4AudioFeatureExtractor: log(mel + mel_floor) (additive, not a clamp)
+                mel_out_ptr[unsafe_offset=m * pt_frames + i] = Float32(log(sum_val + GEMMA4_AUDIO_MEL_FLOOR))
 
             i += n_workers
 

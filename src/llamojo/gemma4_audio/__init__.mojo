@@ -50,6 +50,8 @@ from .transcribe import (
     Gemma4AudioTranscribeParams,
     Gemma4AudioContext,
     gemma4_audio_default_prompt,
+    Gemma4AudioPromptTokens,
+    gemma4_audio_prompt_tokens,
     gemma4_audio_init_from_file,
     gemma4_audio_encode_pcm,
     gemma4_audio_transcribe_chunk,

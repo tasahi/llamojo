@@ -10,6 +10,7 @@ Synthesizes and upgrades `MojoLlama/src/mojollama/mojo_engine/gguf_scanner.mojo`
 
 from std.collections import List, Dict
 from std.ffi import external_call
+from std.math import log
 from std.memory import Pointer, bitcast, unsafe_memcpy, unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 
@@ -375,13 +376,20 @@ struct GGUFContext(Movable):
         cfg.yarn_beta_fast = self.get_float(arch + ".rope.scaling.yarn_beta_fast", 32.0)
         cfg.yarn_beta_slow = self.get_float(arch + ".rope.scaling.yarn_beta_slow", 1.0)
         cfg.yarn_attn_factor = self.get_float(arch + ".rope.scaling.yarn_attn_factor", 1.0)
+        # llama.cpp: with yarn_log_multiplier = m the net cos/sin magnitude is
+        # (1 + 0.1 ln f) / (1 + 0.1 m ln f), so m = 1 cancels the YaRN magnitude scaling.
+        var log_mul = self.get_float(arch + ".rope.scaling.yarn_log_multiplier", 0.0)
+        if log_mul != 0.0 and cfg.rope_freq_scale > 1.0:
+            cfg.yarn_attn_factor /= Float32(1.0) + Float32(0.1) * log_mul * log(cfg.rope_freq_scale)
+        if arch == "mistral3":
+            cfg.attn_temp_scale = self.get_float(arch + ".attention.temperature_scale", 0.0)
 
         # Gemma 4 specific architectural metadata
         if arch == "gemma4":
             cfg.shared_kv_layers = self.get_int("gemma4.attention.shared_kv_layers", 0)
             cfg.sliding_window = self.get_int("gemma4.attention.sliding_window", 512)
             cfg.ple_dim = self.get_int("gemma4.embedding_length_per_layer_input", 256)
-            cfg.logit_softcap = self.get_float("gemma4.final_logit_softcapping", 30.0)
+            cfg.logit_softcap = self.get_float("gemma4.final_logit_softcapping", 0.0)  # absent: no softcap (HF, llama.cpp)
             cfg.head_dim_swa = self.get_int("gemma4.attention.key_length_swa", 256)
             cfg.rope_theta_swa = self.get_float("gemma4.rope.freq_base_swa", 10000.0)
             # Find max intermediate dim if array has different lengths

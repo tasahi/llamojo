@@ -97,9 +97,14 @@ from .kernels_attn import (
 from .models import (
     LayerWeights,
     forward_layer_dense,
+    apply_dense_rope,
+    dense_attn_scale,
 )
+from .kernels_gemm_quant import gemm_quant_rows
+from .models_batch import dense_batch_supported, forward_dense_batch, DENSE_UBATCH
 from .gemma4 import (
     is_gemma4_swa_layer,
+    gemma4_kv_stride,
     forward_gemma4_single_token,
     forward_gemma4_single_embd,
 )

@@ -42,6 +42,7 @@ from .gguf import (
     GGUFValue,
     GGUFTensorInfo,
     GGUFContext,
+    GGUFValueType,
     gguf_load_from_file,
 )
 from .kv_cache import LlamaKVCache
@@ -57,8 +58,13 @@ from .backend import (
     chunk_end,
     LayerWeights,
     forward_layer_dense,
+    dense_batch_supported,
+    forward_dense_batch,
+    DENSE_UBATCH,
     forward_gemma4_single_token,
     forward_gemma4_single_embd,
+    is_gemma4_swa_layer,
+    gemma4_kv_stride,
     apply_logit_softcapping,
     rms_norm,
     dot_quant_row,
@@ -286,6 +292,106 @@ struct llama_model(Movable):
 
 comptime llama_model_p = Pointer[llama_model, MutUntrackedOrigin]
 
+def _gguf_layer_int(gguf: GGUFContext, key: String, l: Int, default: Int) -> Int:
+    """ `key` as a per-layer array (`key[l]`) or a scalar shared by every layer."""
+    var opt = gguf.metadata.find(key)
+    if not opt:
+        return default
+    if opt.value().vtype == GGUFValueType.ARRAY:
+        if l < len(opt.value().int_arr):
+            return Int(opt.value().int_arr[l])
+        return default
+    return gguf.get_int(key, default)
+
+
+def gemma4_apply_layer_plan(mut model: llama_model) raises:
+    """ Fill `LayerWeights.g4_*` from the GGUF so the Gemma 4 decoder has no size baked in.
+
+    Keys (llama.cpp `LLM_ARCH_GEMMA4` naming): attention.sliding_window_pattern, head_count[_kv],
+    key_length[_swa], feed_forward_length, rope.freq_base[_swa], rope.dimension_count[_swa],
+    attention.shared_kv_layers, and the `rope_freqs` tensor (proportional RoPE of global layers).
+    """
+    ref cfg = model.config
+    ref gguf = model.gguf
+    var n_layers = cfg.n_layers
+    var hd_global = gguf.get_int("gemma4.attention.key_length", cfg.head_dim)
+    var hd_swa = gguf.get_int("gemma4.attention.key_length_swa", hd_global)
+    var theta_global = gguf.get_float("gemma4.rope.freq_base", cfg.rope_theta)
+    var theta_swa = gguf.get_float("gemma4.rope.freq_base_swa", theta_global)
+    var rot_swa = min(gguf.get_int("gemma4.rope.dimension_count_swa", hd_swa), hd_swa)
+    var rot_global = min(gguf.get_int("gemma4.rope.dimension_count", hd_global), hd_global)
+
+    # Proportional RoPE: rope_freqs holds 1 for rotated pairs and a huge factor (frequency 0) for
+    # the rest. Only that 1 / inf form reduces to "rotate the first n dims"; anything else is refused.
+    if gguf.has_tensor("rope_freqs.weight"):
+        var info = gguf.get_tensor("rope_freqs.weight")
+        if info.dtype != GGMLType.F32:
+            raise Error("gemma4: rope_freqs must be F32")
+        var f = info.data_ptr.unsafe_bitcast[Float32]()
+        var n_one = 0
+        var tail = False
+        for i in range(Int(info.n_elements)):
+            var v = f[unsafe_offset=i]
+            if v == 1.0 and not tail:
+                n_one += 1
+            elif v >= 1e20:
+                tail = True
+            else:
+                raise Error("gemma4: unsupported rope_freqs factor " + String(v) + " at " + String(i)
+                            + " (only 1 / inf proportional RoPE is implemented)")
+        rot_global = min(rot_global, 2 * n_one)
+
+    if rot_swa != hd_swa:
+        raise Error("gemma4: partial RoPE on sliding-window layers (" + String(rot_swa) + " of "
+                    + String(hd_swa) + " dims) is not implemented")
+
+    var pattern = gguf.metadata.find("gemma4.attention.sliding_window_pattern")
+    var has_pattern = pattern and pattern.value().vtype == GGUFValueType.ARRAY
+    if has_pattern and len(pattern.value().int_arr) < n_layers:
+        raise Error("gemma4: sliding_window_pattern has fewer entries than block_count")
+
+    var n_shared = cfg.shared_kv_layers
+    var n_layer_kv = n_layers - n_shared if (n_shared > 0 and n_shared < n_layers) else n_layers
+    for l in range(n_layers):
+        ref lw = model.layers[l]
+        lw.g4_is_swa = (pattern.value().int_arr[l] != 0) if has_pattern else is_gemma4_swa_layer(l)
+        lw.g4_n_heads = _gguf_layer_int(gguf, "gemma4.attention.head_count", l, cfg.n_heads)
+        lw.g4_n_kv_heads = _gguf_layer_int(gguf, "gemma4.attention.head_count_kv", l, cfg.n_kv_heads)
+        lw.g4_head_dim = hd_swa if lw.g4_is_swa else hd_global
+        lw.g4_ffn_dim = _gguf_layer_int(gguf, "gemma4.feed_forward_length", l, cfg.intermediate_dim)
+        lw.g4_rope_theta = theta_swa if lw.g4_is_swa else theta_global
+        lw.g4_n_rot = rot_swa if lw.g4_is_swa else rot_global
+        # Shared-KV layers read the last non-shared layer of the same attention kind
+        # (llama.cpp: n_layer_kv_from_start - (is_swa ? 2 : 1) for the 4:1 pattern).
+        lw.g4_kv_layer = l
+        if l >= n_layer_kv:
+            lw.g4_kv_layer = -1
+            for j in range(n_layer_kv - 1, -1, -1):
+                if model.layers[j].g4_is_swa == lw.g4_is_swa:
+                    lw.g4_kv_layer = j
+                    break
+            if lw.g4_kv_layer < 0:
+                raise Error("gemma4: shared layer " + String(l) + " has no earlier layer of the same kind")
+        if lw.g4_n_heads <= 0 or lw.g4_n_kv_heads <= 0 or lw.g4_head_dim <= 0 or lw.g4_ffn_dim <= 0:
+            raise Error("gemma4: incomplete shape for layer " + String(l))
+        # Cross-check the metadata against the tensors actually stored.
+        var pfx = "blk." + String(l) + "."
+        if gguf.has_tensor(pfx + "ffn_gate_inp.weight"):
+            raise Error("gemma4: MoE layers (expert blocks) are not implemented")
+        if gguf.has_tensor(pfx + "attn_k.weight") and not gguf.has_tensor(pfx + "attn_v.weight"):
+            raise Error("gemma4: layers without attn_v (attention_k_eq_v) are not implemented")
+        if gguf.has_tensor(pfx + "attn_q.weight"):
+            var q_rows = Int(gguf.get_tensor(pfx + "attn_q.weight").dims[1])
+            if q_rows != lw.g4_n_heads * lw.g4_head_dim:
+                raise Error("gemma4: layer " + String(l) + " attn_q has " + String(q_rows) + " rows, metadata says "
+                            + String(lw.g4_n_heads) + " x " + String(lw.g4_head_dim))
+        if gguf.has_tensor(pfx + "ffn_up.weight"):
+            var f_rows = Int(gguf.get_tensor(pfx + "ffn_up.weight").dims[1])
+            if f_rows != lw.g4_ffn_dim:
+                raise Error("gemma4: layer " + String(l) + " ffn_up has " + String(f_rows) + " rows, metadata says "
+                            + String(lw.g4_ffn_dim))
+
+
 struct llama_context(Movable):
     """ Runtime execution context holding activations, KV cache, worker pool, and logits."""
     var model: llama_model_p
@@ -328,12 +434,28 @@ struct llama_context(Movable):
         self.vocab_size = cfg.vocab_size
         self.n_tokens = 0
 
+        # Gemma 4: widest per-layer shapes (rows of the KV cache are padded to the widest layer)
+        var kv_heads = cfg.n_kv_heads
+        var kv_head_dim = cfg.head_dim
+        var max_q_dim = max(self.dim, cfg.n_heads * cfg.head_dim)
+        var max_ffn_dim = self.hidden_dim
+        var max_heads = cfg.n_heads
+        if cfg.arch == "gemma4":
+            var kv_stride = gemma4_kv_stride(model[].layers.unsafe_ptr(), cfg.n_layers)
+            kv_heads = 1
+            kv_head_dim = kv_stride
+            for l in range(cfg.n_layers):
+                ref lw = model[].layers[l]
+                max_q_dim = max(max_q_dim, lw.g4_n_heads * lw.g4_head_dim)
+                max_ffn_dim = max(max_ffn_dim, lw.g4_ffn_dim)
+                max_heads = max(max_heads, lw.g4_n_heads)
+
         # Initialize KV Cache (with shared KV layers support for architectures like Gemma 4)
         self.kv_cache = LlamaKVCache(
             max_ctx=self.max_ctx,
             n_layers=cfg.n_layers,
-            n_kv_heads=cfg.n_kv_heads,
-            head_dim=cfg.head_dim,
+            n_kv_heads=kv_heads,
+            head_dim=kv_head_dim,
             type_k=params.type_k,
             type_v=params.type_v,
             enable_paged=False,
@@ -345,17 +467,15 @@ struct llama_context(Movable):
         self.pool = LlamaWorkerPool(workers=n_threads, dim=self.dim)
 
         # Allocate contiguous activation workspace buffers
-        var max_q_dim = max(self.dim, cfg.n_heads * cfg.head_dim)
-        var max_ffn_dim = max(self.hidden_dim, 12288 if cfg.arch == "gemma4" else self.hidden_dim)
         self.x = unsafe_alloc[Float32](self.dim)
         self.xb = unsafe_alloc[Float32](max_q_dim)
         self.xb2 = unsafe_alloc[Float32](max_q_dim)
         self.hb = unsafe_alloc[Float32](max_ffn_dim)
         self.hb2 = unsafe_alloc[Float32](max_ffn_dim)
         self.q = unsafe_alloc[Float32](max_q_dim)
-        self.k_buf = unsafe_alloc[Float32](max(cfg.n_kv_heads * cfg.head_dim, 512))
-        self.v_buf = unsafe_alloc[Float32](max(cfg.n_kv_heads * cfg.head_dim, 512))
-        self.att_buf = unsafe_alloc[Float32](cfg.n_heads * self.max_ctx)
+        self.k_buf = unsafe_alloc[Float32](max(cfg.n_kv_heads * cfg.head_dim, kv_heads * kv_head_dim))
+        self.v_buf = unsafe_alloc[Float32](max(cfg.n_kv_heads * cfg.head_dim, kv_heads * kv_head_dim))
+        self.att_buf = unsafe_alloc[Float32](max_heads * self.max_ctx)
 
         # Gemma 4 workspace buffer allocations
         var ple_dim = cfg.ple_dim if cfg.ple_dim > 0 else 256
@@ -498,8 +618,11 @@ def llama_model_load_from_file(
             check_tensors=params.check_tensors,
         )
         var cfg = gguf.build_model_config()
+        var model = llama_model(gguf^, cfg^, params.copy())
+        if model.config.arch == "gemma4":
+            gemma4_apply_layer_plan(model)
         var model_ptr = unsafe_alloc[llama_model](1)
-        model_ptr.unsafe_write(llama_model(gguf^, cfg^, params.copy()))
+        model_ptr.unsafe_write(model^)
         return model_ptr
     except e:
         print("llama_model_load_from_file error:", e)
@@ -613,6 +736,41 @@ def llama_batch_free(mut batch: llama_batch):
 
 # ─── Inference: llama_decode Engine ──────────────────────────────────────────
 
+def _load_token_embedding(model: llama_model_p, batch: llama_batch, tok_idx: Int, dst: FloatPtr):
+    """ Write the input embedding of batch entry `tok_idx` (from `batch.embd` or the token id)."""
+    var dim = model[].config.hidden_dim
+    if Int(batch.embd) != 0:
+        unsafe_memcpy(dest=dst, src=batch.embd.unsafe_offset(tok_idx * dim), count=dim)
+        return
+    var emb_type = model[].token_embd_type
+    var bpr = (dim // Int(ggml_block_size(emb_type))) * Int(ggml_type_size(emb_type))
+    var row_ptr = model[].token_embd.unsafe_offset(Int(batch.token[unsafe_offset=tok_idx]) * bpr)
+    dequantize_row(emb_type, row_ptr, dst, dim)
+
+def _emit_dense_outputs(ctx: llama_context_p, batch: llama_batch, tok_idx: Int, hidden: FloatPtr):
+    """ Logits (when requested) and embeddings for batch entry `tok_idx` from its final hidden state."""
+    var model = ctx[].model
+    var cfg = model[].config
+    var dim = cfg.hidden_dim
+    var vocab_size = max(1, cfg.vocab_size)
+    if batch.logits[unsafe_offset=tok_idx] != 0:
+        var xbp = ctx[].pool.sh[].xbp
+        rms_norm(xbp, hidden, model[].output_norm, dim, cfg.norm_eps)
+        var out_logits = ctx[].logits.unsafe_offset(tok_idx * vocab_size)
+        gemv_quant(
+            out_logits,
+            model[].output_weight,
+            model[].output_weight_type,
+            xbp,
+            vocab_size,
+            dim,
+            ctx[].pool.workers,
+        )
+        if cfg.logit_softcap > 0.0:
+            apply_logit_softcapping(out_logits, vocab_size, cfg.logit_softcap)
+    if Int(ctx[].embeddings) != 0:
+        unsafe_memcpy(dest=ctx[].embeddings.unsafe_offset(tok_idx * dim), src=hidden, count=dim)
+
 def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     """ Run full autoregressive transformer forward pass on tokens in `batch`."""
     if Int(ctx) == 0 or batch.n_tokens <= 0:
@@ -723,80 +881,62 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
         ctx[].n_tokens += n_tokens
         return 0
 
-    # Unified Multi-Token Persistent Batch Forward Pass for Dense Architectures (Llama, Mistral, Ministral)
-    def worker_fn_batch(wid: Int) {imm}:
-        for tok_idx in range(n_tokens):
-            var token = batch.token[unsafe_offset=tok_idx]
-            var pos = Int(batch.pos[unsafe_offset=tok_idx])
-
-            # Step 1: Token embedding lookup into ctx.x (Worker 0 loads, synchronized across workers)
-            if wid == 0:
-                if Int(batch.embd) != 0:
-                    var embd_token = batch.embd.unsafe_offset(tok_idx * dim)
-                    unsafe_memcpy(dest=ctx[].x, src=embd_token, count=dim)
-                else:
-                    var emb_ptr = model[].token_embd
-                    var emb_type = model[].token_embd_type
-                    var blk_sz = Int(ggml_block_size(emb_type))
-                    var type_sz = Int(ggml_type_size(emb_type))
-                    var bpr = (dim // blk_sz) * type_sz
-                    var row_ptr = emb_ptr.unsafe_offset(Int(token) * bpr)
-                    dequantize_row(emb_type, row_ptr, ctx[].x, dim)
-            llama_barrier(sh)
-
-            # Step 2: Multi-layer transformer forward passes
-            for l in range(cfg.n_layers):
-                var lw = model[].layers[l].copy()
-                forward_layer_dense(
-                    l,
-                    pos,
-                    lw,
-                    cfg,
-                    ctx[].x,
-                    ctx[].xb,
-                    ctx[].xb2,
-                    ctx[].hb,
-                    ctx[].hb2,
-                    ctx[].q,
-                    ctx[].k_buf,
-                    ctx[].v_buf,
-                    ctx[].att_buf,
-                    ctx[].kv_cache.k_f32,
-                    ctx[].kv_cache.v_f32,
-                    ctx[].max_ctx,
-                    wid,
-                    sh,
-                )
-
-    if workers == 1:
-        worker_fn_batch(0)
-    else:
-        parallelize(worker_fn_batch, workers, workers)
-
-    # Step 3: Compute final logits and record embeddings for requested token indices
-    for tok_idx in range(n_tokens):
-        if batch.logits[unsafe_offset=tok_idx] != 0:
-            var xbp = sh[].xbp
-            rms_norm(xbp, ctx[].x, model[].output_norm, dim, cfg.norm_eps)
-
-            var out_logits = ctx[].logits.unsafe_offset(tok_idx * vocab_size)
-            gemv_quant(
-                out_logits,
-                model[].output_weight,
-                model[].output_weight_type,
-                xbp,
-                vocab_size,
-                dim,
-                workers,
+    # Dense architectures (Llama, Mistral, Ministral)
+    var layers = model[].layers.unsafe_ptr()
+    if n_tokens > 1 and dense_batch_supported(layers, cfg.n_layers):
+        # Batched prefill: up to DENSE_UBATCH tokens go through each layer together
+        var ubatch = min(n_tokens, DENSE_UBATCH)
+        var hidden = unsafe_alloc[Float32](ubatch * dim)
+        var start = 0
+        while start < n_tokens:
+            var n = min(ubatch, n_tokens - start)
+            for t in range(n):
+                _load_token_embedding(model, batch, start + t, hidden.unsafe_offset(t * dim))
+            forward_dense_batch(
+                layers, cfg, n, batch.pos.unsafe_offset(start), hidden,
+                ctx[].kv_cache.k_f32, ctx[].kv_cache.v_f32, ctx[].max_ctx, sh,
             )
+            for t in range(n):
+                _emit_dense_outputs(ctx, batch, start + t, hidden.unsafe_offset(t * dim))
+            unsafe_memcpy(dest=ctx[].x, src=hidden.unsafe_offset((n - 1) * dim), count=dim)
+            start += n
+        hidden.unsafe_free()
+    else:
+        # One token at a time (generation, MoE and partial models)
+        for tok_idx in range(n_tokens):
+            var pos = Int(batch.pos[unsafe_offset=tok_idx])
+            _load_token_embedding(model, batch, tok_idx, ctx[].x)
 
-            if cfg.logit_softcap > 0.0:
-                apply_logit_softcapping(out_logits, vocab_size, cfg.logit_softcap)
+            def worker_fn(wid: Int) {imm}:
+                for l in range(cfg.n_layers):
+                    var lw = model[].layers[l].copy()
+                    forward_layer_dense(
+                        l,
+                        pos,
+                        lw,
+                        cfg,
+                        ctx[].x,
+                        ctx[].xb,
+                        ctx[].xb2,
+                        ctx[].hb,
+                        ctx[].hb2,
+                        ctx[].q,
+                        ctx[].k_buf,
+                        ctx[].v_buf,
+                        ctx[].att_buf,
+                        ctx[].kv_cache.k_f32,
+                        ctx[].kv_cache.v_f32,
+                        ctx[].max_ctx,
+                        wid,
+                        sh,
+                    )
 
-        # Record embeddings if requested
-        if Int(ctx[].embeddings) != 0:
-            var embd_dest = ctx[].embeddings.unsafe_offset(tok_idx * dim)
-            unsafe_memcpy(dest=embd_dest, src=ctx[].x, count=dim)
+            if workers == 1:
+                worker_fn(0)
+            else:
+                parallelize(worker_fn, workers, workers)
+            # Outputs must be taken now: ctx.x is overwritten by the next token
+            _emit_dense_outputs(ctx, batch, tok_idx, ctx[].x)
 
     ctx[].n_tokens += n_tokens
     return 0

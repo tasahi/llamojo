@@ -14,6 +14,7 @@ Features:
 
 from std.memory import Pointer, unsafe_memcpy, unsafe_memset_zero
 from std.utils import StaticTuple
+from std.math import sqrt, log
 from max.algorithm import parallelize
 
 from ..types import ModelConfig, GGMLType, ggml_block_size, ggml_type_size
@@ -89,6 +90,16 @@ struct LayerWeights(ImplicitlyCopyable, Copyable, Movable):
     var dtype_inp_gate: UInt32
     var dtype_proj: UInt32
 
+    # Gemma 4 per-layer shape, read from GGUF metadata (`gemma4_apply_layer_plan` in llama.mojo)
+    var g4_is_swa: Bool          # sliding-window layer (attention.sliding_window_pattern)
+    var g4_n_heads: Int          # attention.head_count[l]
+    var g4_n_kv_heads: Int       # attention.head_count_kv[l]
+    var g4_head_dim: Int         # key_length_swa (SWA) or key_length (global)
+    var g4_ffn_dim: Int          # feed_forward_length[l]
+    var g4_rope_theta: Float32   # rope.freq_base_swa (SWA) or rope.freq_base (global)
+    var g4_n_rot: Int            # rotated dims (proportional RoPE: rope_freqs factors == 1)
+    var g4_kv_layer: Int         # KV-cache slot read by this layer (== l when it writes its own KV)
+
     def __init__(out self):
         var z: Int = 0
         self.attn_norm = FloatPtr(unsafe_from_address=z)
@@ -126,6 +137,55 @@ struct LayerWeights(ImplicitlyCopyable, Copyable, Movable):
         self.layer_output_scale = 1.0
         self.dtype_inp_gate = GGMLType.F32
         self.dtype_proj = GGMLType.F32
+        self.g4_is_swa = True
+        self.g4_n_heads = 0
+        self.g4_n_kv_heads = 0
+        self.g4_head_dim = 0
+        self.g4_ffn_dim = 0
+        self.g4_rope_theta = 10000.0
+        self.g4_n_rot = 0
+        self.g4_kv_layer = -1
+
+# ─── Dense-Model Position Helpers (shared with the batched prefill path) ─────
+
+def apply_dense_rope(cfg: ModelConfig, q: FloatPtr, k: FloatPtr, pos: Int):
+    """ Apply the model's RoPE variant in place to one token's Q and K heads."""
+    if cfg.rope_scaling_type == 2: # YaRN
+        # In GGUF, rope.scaling.factor is the context extension factor (e.g. 16.0).
+        # YaRN frequency scaling factor passed to apply_rope_yarn is 1.0 / factor (e.g. 1.0 / 16.0).
+        var freq_scale = (Float32(1.0) / cfg.rope_freq_scale) if cfg.rope_freq_scale > 1.0 else cfg.rope_freq_scale
+        apply_rope_yarn(
+            q,
+            k,
+            cfg.n_heads,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            pos,
+            cfg.rope_theta,
+            freq_scale,
+            cfg.rope_orig_ctx_len,
+            cfg.yarn_beta_fast,
+            cfg.yarn_beta_slow,
+            Float32(1.0),
+            cfg.yarn_attn_factor,
+            cfg.rope_type != 0,
+        )
+    elif cfg.rope_type == 0:
+        apply_rope_norm(q, k, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta, cfg.rope_freq_scale)
+    else:
+        apply_rope_neox(q, k, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos, cfg.rope_theta, cfg.rope_freq_scale)
+
+@always_inline
+def dense_attn_scale(cfg: ModelConfig, pos: Int) -> Float32:
+    """ Attention score scale for the query at `pos`; 0.0 selects the default `1 / sqrt(head_dim)`.
+
+    With `attention.temperature_scale` = s (llama.cpp `llm_graph_input_attn_temp`, log form):
+    `(1 + s * ln(floor(pos / n_ctx_orig) + 1)) / sqrt(head_dim)`.
+    """
+    if cfg.attn_temp_scale == 0.0 or cfg.rope_orig_ctx_len <= 0:
+        return 0.0
+    var temp = Float32(1.0) + cfg.attn_temp_scale * log(Float32(pos // cfg.rope_orig_ctx_len + 1))
+    return temp / sqrt(Float32(cfg.head_dim))
 
 # ─── Multi-Architecture Transformer Forward Worker ────────────────────────────
 
@@ -224,30 +284,7 @@ def forward_layer_dense(
 
     # 3. RoPE: apply in-place to worker's heads (worker 0 applies for all if 1 worker)
     if wid == 0:
-        if cfg.rope_scaling_type == 2: # YaRN
-            # In GGUF, rope.scaling.factor is the context extension factor (e.g. 16.0).
-            # YaRN frequency scaling factor passed to apply_rope_yarn is 1.0 / factor (e.g. 1.0 / 16.0).
-            var freq_scale = (Float32(1.0) / cfg.rope_freq_scale) if cfg.rope_freq_scale > 1.0 else cfg.rope_freq_scale
-            apply_rope_yarn(
-                q,
-                k_buf,
-                n_heads,
-                n_kv_heads,
-                head_dim,
-                pos,
-                cfg.rope_theta,
-                freq_scale,
-                cfg.rope_orig_ctx_len,
-                cfg.yarn_beta_fast,
-                cfg.yarn_beta_slow,
-                Float32(1.0),
-                cfg.yarn_attn_factor,
-                cfg.rope_type != 0,
-            )
-        elif cfg.rope_type == 0:
-            apply_rope_norm(q, k_buf, n_heads, n_kv_heads, head_dim, pos, cfg.rope_theta, cfg.rope_freq_scale)
-        else:
-            apply_rope_neox(q, k_buf, n_heads, n_kv_heads, head_dim, pos, cfg.rope_theta, cfg.rope_freq_scale)
+        apply_dense_rope(cfg, q, k_buf, pos)
     llama_barrier(sh)
 
     # 4. Write new K, V into cache at current slot `pos`
@@ -275,6 +312,7 @@ def forward_layer_dense(
         h0,
         h1,
         sliding_window=cfg.sliding_window,
+        attn_scale=dense_attn_scale(cfg, pos),
     )
     llama_barrier(sh)
 

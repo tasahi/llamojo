@@ -6,12 +6,13 @@ Implements:
    - Token identity lookup from per_layer_token_embd scaled by sqrt(ple_dim) = 16.0
    - Context projection: inputs_embeds @ per_layer_model_proj / sqrt(dim), normalized by per_layer_proj_norm
    - Combined PLE: (proj + tok_embd) / sqrt(2.0)
-3. 35-Layer Hybrid Transformer execution:
-   - SWA layers (0..3, 5..8, etc.): head_dim=256, rope_base=10,000, sliding_window=512
-   - Global layers (4, 9, 14, 19, 24, 29, 34): head_dim=512, rope_base=1,000,000, full context
-   - Shared KV layers (15..34): reuse physical KV from layer 13 (SWA) or 14 (Global)
+3. Hybrid transformer layers. Every per-layer shape comes from `LayerWeights.g4_*`, filled from
+   the GGUF by `gemma4_apply_layer_plan` (llama.mojo); for gemma-4-E2B that gives:
+   - SWA layers: head_dim=256, rope_base=10,000, sliding_window=512
+   - Global layers (4, 9, ..., 34): head_dim=512, rope_base=1,000,000, 128 rotated dims, full context
+   - Shared KV layers (15..34): read the KV of the last non-shared layer of the same kind (13 / 14)
    - Attention pre-norm, Q/K per-head RMSNorm, unweighted V RMSNorm, RoPE, GQA, output projection, post-attention norm
-   - FFN pre-norm, GELU fused gated FFN, down projection, post-FFN norm
+   - FFN pre-norm, GELU fused gated FFN (per-layer width), down projection, post-FFN norm
    - Per-layer PLE gating: gelu(x @ inp_gate) * ple_slice @ proj -> post_norm -> residual
    - Layer output scalar
 4. Final RMSNorm + tied LM-head dot product + logit softcapping (+/- 30.0).
@@ -52,8 +53,18 @@ from .models import LayerWeights
 
 @always_inline
 def is_gemma4_swa_layer(layer: Int) -> Bool:
-    """ Gemma 4 repeating pattern: 4 SWA layers followed by 1 Global layer (layers 4, 9, 14, 19, 24, 29, 34 are global)."""
+    """ Default Gemma 4 pattern (4 SWA + 1 global), used only when the GGUF has no
+    `gemma4.attention.sliding_window_pattern`."""
     return (layer % 5) != 4
+
+
+def gemma4_kv_stride(layers: Pointer[LayerWeights, MutUntrackedOrigin], n_layers: Int) -> Int:
+    """ Floats per token per layer in the Gemma 4 KV cache: the widest `n_kv_heads * head_dim`."""
+    var s = 0
+    for l in range(n_layers):
+        var lw = layers[unsafe_offset=l]
+        s = max(s, lw.g4_n_kv_heads * lw.g4_head_dim)
+    return s
 
 def forward_gemma4_single_token(
         token: Int32,
@@ -93,6 +104,7 @@ def forward_gemma4_single_token(
     var ple_total = n_layers * ple_dim
     var eps = cfg.norm_eps
     var is_embd_input = Int(input_embd) != 0
+    var kv_stride = gemma4_kv_stride(layers, n_layers)
 
     # ─────────────────────────────────────────────────────────────────────────
     # Step 1: Input Embedding & Scaling (skip sqrt(dim) scaling for raw embd)
@@ -145,17 +157,17 @@ def forward_gemma4_single_token(
             ple_buf[unsafe_offset=i] = (ple_proj_buf[unsafe_offset=i] + ple_tok_buf[unsafe_offset=i]) * fusion_scale
 
     # ─────────────────────────────────────────────────────────────────────────
-    # Step 3: Sequential 35-Layer Transformer Pipeline
+    # Step 3: Transformer layers (shapes from the per-layer GGUF plan)
     # ─────────────────────────────────────────────────────────────────────────
     for l in range(n_layers):
         var lw = layers[unsafe_offset=l]
-        var is_swa = is_gemma4_swa_layer(l)
-        var head_dim = 256 if is_swa else 512
-        var n_heads = cfg.n_heads
-        var n_kv_heads = cfg.n_kv_heads
+        var is_swa = lw.g4_is_swa
+        var head_dim = lw.g4_head_dim
+        var n_heads = lw.g4_n_heads
+        var n_kv_heads = lw.g4_n_kv_heads
         var q_dim = n_heads * head_dim
         var kv_dim = n_kv_heads * head_dim
-        var rope_theta = Float32(10000.0) if is_swa else Float32(1000000.0)
+        var rope_theta = lw.g4_rope_theta
 
         # --- A. Pre-Attention RMSNorm ---
         rms_norm(xb, x, lw.attn_norm, dim, eps)
@@ -167,13 +179,13 @@ def forward_gemma4_single_token(
         if Int(lw.attn_q_norm) != 0:
             rms_norm_per_head(q, lw.attn_q_norm, n_heads, head_dim, eps)
 
-        # Q RoPE (for Global layers, max_rot_dim=128 cuts off the upper 384 dims as in rope_freqs)
-        var max_rot = 256 if is_swa else 128
+        # Q RoPE (proportional RoPE: dims past g4_n_rot have rope_freqs = inf and stay unrotated)
+        var max_rot = lw.g4_n_rot
         apply_rope_neox(q, k_buf, n_heads, 0, head_dim, pos, rope_theta, Float32(1.0), max_rot)
 
         # --- C. Key / Value Projection & Cache ---
-        var phys_layer = l
-        if l < 15:
+        var phys_layer = lw.g4_kv_layer
+        if phys_layer == l:
             # Active KV layer: compute K & V
             var blk_sz_k = Int(ggml_block_size(lw.dtype_k))
             var type_sz_k = Int(ggml_type_size(lw.dtype_k))
@@ -193,25 +205,24 @@ def forward_gemma4_single_token(
             if Int(lw.attn_k_norm) != 0:
                 rms_norm_per_head(k_buf, lw.attn_k_norm, n_kv_heads, head_dim, eps)
 
-            # V unweighted RMSNorm
-            rms_norm_no_weight(v_buf, v_buf, kv_dim, eps)
+            # V unweighted RMSNorm, per KV head
+            for h in range(n_kv_heads):
+                var v_head = v_buf.unsafe_offset(h * head_dim)
+                rms_norm_no_weight(v_head, v_head, head_dim, eps)
 
-            # K RoPE (for Global layers, max_rot_dim=128 cuts off the upper 384 dims as in rope_freqs)
+            # K RoPE
             apply_rope_neox(q, k_buf, 0, n_kv_heads, head_dim, pos, rope_theta, Float32(1.0), max_rot)
 
             # Store to KV cache at slot pos
-            var cache_k = k_cache.unsafe_offset(l * max_ctx * 512 + pos * 512)
-            var cache_v = v_cache.unsafe_offset(l * max_ctx * 512 + pos * 512)
+            var cache_k = k_cache.unsafe_offset((l * max_ctx + pos) * kv_stride)
+            var cache_v = v_cache.unsafe_offset((l * max_ctx + pos) * kv_stride)
             unsafe_memcpy(dest=cache_k, src=k_buf, count=kv_dim)
             unsafe_memcpy(dest=cache_v, src=v_buf, count=kv_dim)
-        else:
-            # Reused KV layer: reuse layer 13 for SWA, layer 14 for Global
-            phys_layer = 13 if is_swa else 14
 
         # --- D. Attention Computation ---
-        var layer_k_cache_base = k_cache.unsafe_offset(phys_layer * max_ctx * 512)
-        var layer_v_cache_base = v_cache.unsafe_offset(phys_layer * max_ctx * 512)
-        var sw_len = 512 if is_swa else 0
+        var layer_k_cache_base = k_cache.unsafe_offset(phys_layer * max_ctx * kv_stride)
+        var layer_v_cache_base = v_cache.unsafe_offset(phys_layer * max_ctx * kv_stride)
+        var sw_len = cfg.sliding_window if is_swa else 0
         gqa_decode(
             q,
             layer_k_cache_base,
@@ -227,7 +238,7 @@ def forward_gemma4_single_token(
             n_heads,
             sliding_window=sw_len,
             attn_scale=Float32(1.0), # Gemma 4 uses 1.0 attention scale
-            stride_kv=512,           # Gemma 4 KV cache slots are padded to 512 floats
+            stride_kv=kv_stride,     # cache rows are padded to the widest layer
         )
 
         # --- E. Attention Output Projection + Post-Attention Norm + Residual ---
@@ -240,8 +251,7 @@ def forward_gemma4_single_token(
             x[unsafe_offset=i] += xb[unsafe_offset=i]
 
         # --- F. Feed-Forward Network (GELU Gated) ---
-        # Gemma 4 has per-layer FFN intermediate dims (layers 0..14: 6144, layers 15..34: 12288)
-        var hidden_dim = 6144 if l < 15 else 12288
+        var hidden_dim = lw.g4_ffn_dim
         rms_norm(xb, x, lw.ffn_norm, dim, eps)
 
         gemv_gate_up_fused(hb, lw.w_gate, lw.dtype_gate, lw.w_up, lw.dtype_up, xb, hidden_dim, dim)

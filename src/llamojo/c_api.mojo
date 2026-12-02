@@ -944,7 +944,9 @@ def gemma4_audio_encode_wav(
             return -2
         var pcm_ptr = FloatPtr(unsafe_from_address=Int(pcm.unsafe_ptr()))
         var emb = Gemma4AudioEmbeddings()
-        if not _gemma4_audio_encode_pcm(ctx[], pcm_ptr, n_samples, emb):
+        var enc_ok = _gemma4_audio_encode_pcm(ctx[], pcm_ptr, n_samples, emb)
+        _ = pcm^  # keep the samples alive while `pcm_ptr` is read
+        if not enc_ok:
             emb.free()
             return -3
         var needed = emb.n_tokens * emb.dim

@@ -71,7 +71,7 @@ All architectural constants and tensor names below are verified directly against
 | **FFT Size (`n_fft`)** | `512` (`257` frequency bins) | `400` (`201` frequency bins) | Power-of-2 radix-2 FFT directly applicable (`512 = 2^9`) |
 | **Hop Length** | `160` samples (10 ms) | `160` samples (10 ms) | Identical hop |
 | **Mel Scale** | **HTK**, no Slaney area norm (`scale = 1.0`) | Slaney | Must build HTK mel filterbank matrix |
-| **Spectrum & Log** | **Magnitude** (`use_magnitude = true`), **natural log** (`ln(max(mel, 0.001))`) | Power spectrum (`\|X\|^2`), `log10` + Whisper clamp/norm | `mel_floor = 0.001f`, `norm_per_feature = false` |
+| **Spectrum & Log** | **Magnitude** (`use_magnitude = true`), **natural log** (`ln(mel + 0.001)`) | Power spectrum (`\|X\|^2`), `log10` + Whisper clamp/norm | `mel_floor = 0.001f`, `norm_per_feature = false` |
 | **Preemphasis** | `0.0` (disabled) | `0.0` | No preemphasis filter |
 | **Padding & Chunking** | 30 s chunks (`480,000` samples); semicausal left-pad `pad_left = 160` (`center_padding = false`); `pt_frames = (chunk_len + 160 - 321) / 160 + 1` | 30 s zero-padded to 3,000 frames, centered | Each 30 s chunk produces ~`3,000` mel frames $\rightarrow$ ~`750` audio tokens after 4x subsampling |
 
@@ -149,7 +149,7 @@ flowchart LR
 3. **512-Point Radix-2 FFT & Zero-Padded Hann Window**:
    - Build a `512`-sample periodic Hann cache where indices `0..319` are `0.5 - 0.5 * cos(2 * pi * i / 320)` and indices `320..511` are `0.0`.
    - Implement a fast radix-2 Cooley-Tukey FFT of size `512` (power of 2, simpler and faster than Whisper's mixed-radix `400`-point FFT).
-   - Compute **magnitude** spectrum $\sqrt{\text{re}^2 + \text{im}^2}$ (not squared power), multiply by the `128 × 257` mel matrix, and take $\ln(\max(\text{mel}, 0.001))$.
+   - Compute **magnitude** spectrum $\sqrt{\text{re}^2 + \text{im}^2}$ (not squared power), multiply by the `128 × 257` mel matrix, and take $\ln(\text{mel} + 0.001)$.
 4. **30-Second Chunking & Semicausal Padding**:
    - Split input PCM into `480,000`-sample (30 s) chunks.
    - Left-pad each chunk by `pad_left = 160` zeros (`center_padding = false`), compute exact PyTorch frame count `pt_frames = (chunk_len + 160 - 321) // 160 + 1`, right-pad so `(pt_frames - 1) * 160 + 512` samples are available, and trim output to `[128, pt_frames]`.

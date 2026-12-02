@@ -162,13 +162,13 @@ def test_multithreaded_mel_parity() raises:
         assert_true(v1 >= floor_log - 1e-4)
         assert_almost_equal(v1, v4, atol=1e-5)
 
-    # Cross-check against reference mtmd_audio_preprocessor_gemma4a / HF Gemma4AudioFeatureExtractor values
+    # Values from HF Gemma4AudioFeatureExtractor (transformers 5.23) on this signal: log(mel + 1e-3)
     var n_len = mel_1t.n_len
-    assert_almost_equal(mel_1t.data[unsafe_offset=0 * n_len + 0], Float32(-6.9077553), atol=1e-4)
-    assert_almost_equal(mel_1t.data[unsafe_offset=15 * n_len + 10], Float32(-2.4016533), atol=1e-4)
-    assert_almost_equal(mel_1t.data[unsafe_offset=30 * n_len + 50], Float32(-1.3582773), atol=1e-4)
-    assert_almost_equal(mel_1t.data[unsafe_offset=31 * n_len + 50], Float32(-2.0519731), atol=1e-4)
-    assert_almost_equal(mel_1t.data[unsafe_offset=64 * n_len + 98], Float32(-6.1377015), atol=1e-4)
+    assert_almost_equal(mel_1t.data[unsafe_offset=0 * n_len + 0], Float32(-6.9077554), atol=1e-4)
+    assert_almost_equal(mel_1t.data[unsafe_offset=15 * n_len + 10], Float32(-2.3906739), atol=1e-4)
+    assert_almost_equal(mel_1t.data[unsafe_offset=30 * n_len + 50], Float32(-1.3543953), atol=1e-4)
+    assert_almost_equal(mel_1t.data[unsafe_offset=31 * n_len + 50], Float32(-2.0442197), atol=1e-4)
+    assert_almost_equal(mel_1t.data[unsafe_offset=64 * n_len + 98], Float32(-5.7572446), atol=1e-4)
 
     mel_1t.free()
     mel_4t.free()

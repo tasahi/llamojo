@@ -122,6 +122,7 @@ from .backend import (
     LayerWeights,
     forward_layer_dense,
     is_gemma4_swa_layer,
+    gemma4_kv_stride,
     forward_gemma4_single_token,
     forward_gemma4_single_embd,
 )

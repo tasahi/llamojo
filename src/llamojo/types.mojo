@@ -355,6 +355,7 @@ struct ModelConfig(ImplicitlyCopyable, Copyable, Movable):
     var rope_orig_ctx_len: Int   # {arch}.rope.scaling.original_context_length
     var yarn_beta_fast: Float32  # {arch}.rope.scaling.yarn_beta_fast
     var yarn_beta_slow: Float32  # {arch}.rope.scaling.yarn_beta_slow
+    var attn_temp_scale: Float32 # mistral3.attention.temperature_scale (0: off)
     var yarn_attn_factor: Float32# {arch}.rope.scaling.yarn_attn_factor
 
     # Gemma 4 specific architectural metadata
@@ -390,6 +391,7 @@ struct ModelConfig(ImplicitlyCopyable, Copyable, Movable):
         self.yarn_beta_fast = 32.0
         self.yarn_beta_slow = 1.0
         self.yarn_attn_factor = 1.0
+        self.attn_temp_scale = 0.0
 
         self.shared_kv_layers = 0
         self.sliding_window = 0
