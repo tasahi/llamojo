@@ -10,6 +10,7 @@ Tests:
 from std.collections import List
 from std.memory import Pointer, unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
+from std.os.path import exists
 from std.testing import assert_true, assert_equal, assert_almost_equal
 
 from llamojo import (
@@ -140,10 +141,27 @@ def test_whisper_encode_layer_equivalence() raises:
     print("  ✓ whisper_encode_layer single-worker vs multi-worker equivalence verified")
 
 
+def _resolve_whisper_bin() -> String:
+    if exists("models/ggml-base.en.bin"):
+        return "models/ggml-base.en.bin"
+    return "/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin"
+
+
+def _resolve_jfk_wav() -> String:
+    if exists("data/jfk.wav"):
+        return "data/jfk.wav"
+    if exists("models/jfk.wav"):
+        return "models/jfk.wav"
+    return "/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav"
+
+
 def test_real_whisper_jfk_encode_decode() raises:
     print("Testing end-to-end Whisper encode + decode on ggml-base.en.bin + jfk.wav...")
-    var bin_path = "/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin"
-    var wav_path = "/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav"
+    var bin_path = _resolve_whisper_bin()
+    var wav_path = _resolve_jfk_wav()
+    if not exists(wav_path):
+        print("  (Skipping end-to-end JFK encode+decode; jfk.wav not found)")
+        return
 
     var model = whisper_load_model_from_file(bin_path)
     var state = WhisperState(model)

@@ -56,6 +56,7 @@ struct WhisperHParams(ImplicitlyCopyable, Copyable, Movable):
     var eps: Float32
 
     def __init__(out self):
+        """ Initialize default Whisper tiny/base hyperparameters."""
         self.n_vocab = 51864
         self.n_audio_ctx = 1500
         self.n_audio_state = 384
@@ -87,6 +88,7 @@ struct WhisperVocab(Movable):
     var token_beg: Int32
 
     def __init__(out self):
+        """ Initialize English Whisper special token IDs and empty token maps."""
         self.n_vocab = 51864
         self.id_to_token = List[String]()
         self.token_to_id = Dict[String, Int32]()
@@ -101,9 +103,11 @@ struct WhisperVocab(Movable):
         self.token_beg = 50363
 
     def is_multilingual(self) -> Bool:
+        """ Return True if vocabulary size indicates a multilingual Whisper model."""
         return self.n_vocab >= 51865
 
     def num_languages(self) -> Int:
+        """ Return number of supported languages derived from `n_vocab`."""
         var extra = 1 if self.is_multilingual() else 0
         return self.n_vocab - 51765 - extra
 
@@ -194,6 +198,7 @@ struct WhisperEncoderLayer(ImplicitlyCopyable, Copyable, Movable):
     var dtype_mlp_1: UInt32
 
     def __init__(out self):
+        """ Initialize null encoder layer weight pointers with F16 default dtypes."""
         self.attn_ln_0_w = null_ptr[Float32]()
         self.attn_ln_0_b = null_ptr[Float32]()
         self.attn_q_w = null_ptr[UInt8]()
@@ -261,6 +266,7 @@ struct WhisperDecoderLayer(ImplicitlyCopyable, Copyable, Movable):
     var dtype_mlp_1: UInt32
 
     def __init__(out self):
+        """ Initialize null decoder layer weight pointers with F16 default dtypes."""
         self.attn_ln_0_w = null_ptr[Float32]()
         self.attn_ln_0_b = null_ptr[Float32]()
         self.attn_q_w = null_ptr[UInt8]()
@@ -303,11 +309,13 @@ struct WhisperDecoderLayer(ImplicitlyCopyable, Copyable, Movable):
 # ─── Unified Whisper Model Handle ────────────────────────────────────────────
 
 struct WhisperTensorEntry(ImplicitlyCopyable, Copyable, Movable):
+    """ Registry entry mapping a Whisper tensor name to its pointer, dtype, and byte size."""
     var ptr: BytePtr
     var dtype: UInt32
     var n_bytes: Int
 
     def __init__(out self, ptr: BytePtr, dtype: UInt32, n_bytes: Int):
+        """ Initialize a tensor entry from raw pointer, GGML dtype, and byte count."""
         self.ptr = ptr
         self.dtype = dtype
         self.n_bytes = n_bytes
@@ -352,6 +360,7 @@ struct WhisperModel(Movable):
     var is_gguf: Bool
 
     def __init__(out self):
+        """ Initialize an empty Whisper model with null tensor pointers."""
         self.hparams = WhisperHParams()
         self.filters = WhisperFilters()
         self.vocab = WhisperVocab()
@@ -385,15 +394,18 @@ struct WhisperModel(Movable):
         self.is_gguf = False
 
     def get_ptr(self, name: String) -> BytePtr:
+        """ Look up raw byte pointer for tensor `name`, or null if absent."""
         var opt = self.tensor_Registry.find(name)
         if opt:
             return opt.value().ptr
         return null_ptr[UInt8]()
 
     def get_f32_ptr(self, name: String) -> FloatPtr:
+        """ Look up tensor `name` cast to `FloatPtr`."""
         return self.get_ptr(name).unsafe_bitcast[Float32]()
 
     def get_dtype(self, name: String, default_dtype: UInt32 = GGMLType.F16) -> UInt32:
+        """ Look up GGML dtype for tensor `name`, returning `default_dtype` if absent."""
         var opt = self.tensor_Registry.find(name)
         if opt:
             return opt.value().dtype
@@ -489,6 +501,7 @@ struct WhisperModel(Movable):
             self.layers_decoder.append(dl^)
 
     def free(mut self):
+        """ Release filterbank, GGUF context, or mmap backing memory."""
         self.filters.free()
         if self.is_gguf:
             self.gguf_ctx.free()
@@ -505,12 +518,13 @@ struct WhisperModel(Movable):
 # ─── Unified Loader Entrypoint (`whisper_load_model_from_file`) ──────────────
 
 def _read_bytes_as_string(d: BytePtr, offset: Int, length: Int) -> String:
+    """ Decode `length` UTF-8 bytes from `d + offset` into a `String`."""
     if length <= 0:
         return ""
     var buf = List[UInt8](capacity=length + 1)
     for i in range(length):
         buf.append(d[unsafe_offset=offset + i])
-    return String(unsafe_from_utf8=buf^)
+    return String(unsafe_from_utf8=buf)
 
 
 def whisper_load_model_from_file(path: String) raises -> WhisperModel:

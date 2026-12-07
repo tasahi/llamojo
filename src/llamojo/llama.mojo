@@ -1,4 +1,5 @@
-""" Public llama.h-compatible API for llamojo.\n
+""" Public llama.h-compatible API for llamojo.
+
 Phases 1-3 complete implementation:
   - llama_backend_init / llama_backend_free / llama_print_system_info
   - llama_model_default_params / llama_context_default_params / llama_model_quantize_default_params
@@ -110,6 +111,7 @@ struct llama_model(Movable):
             var config: ModelConfig,
             params: llama_model_params,
         ):
+        """ Construct a `llama_model` by binding vocabulary, layers, and Gemma 4 weights from `gguf`."""
         self.vocab_tokens = List[String]()
         self.vocab_scores = List[Float32]()
         self.vocab_types = List[Int32]()
@@ -425,6 +427,7 @@ struct llama_context(Movable):
     var allocated: Bool
 
     def __init__(out self, model: llama_model_p, params: llama_context_params):
+        """ Allocate KV cache, worker pool, and activation scratchpads for `model`."""
         self.model = model
         self.params = params
         var cfg = model[].config
@@ -463,7 +466,7 @@ struct llama_context(Movable):
         )
 
         # Initialize Persistent Spin-Barrier Worker Pool
-        var n_threads = Int(params.n_threads) if params.n_threads > 0 else max(1, num_logical_cores())
+        var n_threads = Int(params.n_threads) if params.n_threads > 0 else max(1, num_performance_cores())
         self.pool = LlamaWorkerPool(workers=n_threads, dim=self.dim)
 
         # Allocate contiguous activation workspace buffers
@@ -499,6 +502,7 @@ struct llama_context(Movable):
         self.allocated = True
 
     def deinit_storage(mut self):
+        """ Release all context activation buffers, KV cache, and worker pool."""
         if self.allocated:
             self.x.unsafe_free()
             self.xb.unsafe_free()
@@ -526,41 +530,51 @@ comptime llama_context_p = Pointer[llama_context, MutUntrackedOrigin]
 # ─── Backend Lifecycle & System Capabilities ─────────────────────────────────
 
 def llama_backend_init():
+    """ Initialize global CPU backend capabilities and SIMD width."""
     _ = SIMD_WIDTH
     _ = num_performance_cores()
 
 def llama_backend_free():
+    """ Release global backend resources (no-op on pure CPU)."""
     pass
 
 def llama_numa_init(numa: Int32):
+    """ Configure NUMA memory policy (no-op stub for `llama.h` parity)."""
     pass
 
 @always_inline
 def llama_time_us() -> Int64:
+    """ Return current monotonic timestamp in microseconds."""
     return Int64(time.perf_counter_ns() // 1000)
 
 @always_inline
 def llama_max_devices() -> Int:
+    """ Return number of available compute devices."""
     return 1
 
 @always_inline
 def llama_supports_mmap() -> Bool:
+    """ Return True when POSIX mmap model loading is supported."""
     return True
 
 @always_inline
 def llama_supports_mlock() -> Bool:
+    """ Return True when POSIX mlock memory pinning is supported."""
     return True
 
 @always_inline
 def llama_supports_gpu_offload() -> Bool:
+    """ Return False on pure-CPU builds."""
     return False
 
 def llama_print_system_info() -> String:
+    """ Return human-readable runtime ISA and memory capabilities string."""
     return "llamojo (Pure Mojo 1.1.0) | " + simd_info() + " | mmap=1 | mlock=1"
 
 # ─── Default Parameters ──────────────────────────────────────────────────────
 
 def llama_model_default_params() -> llama_model_params:
+    """ Return default `llama_model_params` with mmap enabled."""
     return llama_model_params(
         n_gpu_layers=0,
         split_mode=llama_split_mode.LLAMA_SPLIT_MODE_NONE,
@@ -572,7 +586,8 @@ def llama_model_default_params() -> llama_model_params:
     )
 
 def llama_context_default_params() -> llama_context_params:
-    var hw_threads = Int32(max(1, num_logical_cores()))
+    """ Return default `llama_context_params` sized to performance CPU cores."""
+    var hw_threads = Int32(max(1, num_performance_cores()))
     return llama_context_params(
         n_ctx=512,
         n_batch=2048,
@@ -591,6 +606,7 @@ def llama_context_default_params() -> llama_context_params:
     )
 
 def llama_model_quantize_default_params() -> llama_model_quantize_params:
+    """ Return default `llama_model_quantize_params` targeting Q4_K."""
     return llama_model_quantize_params(
         nthread=Int32(max(1, num_performance_cores())),
         ftype=GGMLType.Q4_K,
@@ -609,6 +625,7 @@ def llama_model_load_from_file(
         path_model: String,
         params: llama_model_params,
     ) -> llama_model_p:
+    """ Load a GGUF model from `path_model` and return an allocated model handle."""
     try:
         var gguf = gguf_load_from_file(
             path_model,
@@ -632,9 +649,11 @@ def llama_load_model_from_file(
         path_model: String,
         params: llama_model_params,
     ) -> llama_model_p:
+    """ Deprecated alias for `llama_model_load_from_file`."""
     return llama_model_load_from_file(path_model, params)
 
 def llama_model_free(model: llama_model_p):
+    """ Free GGUF mapping and heap storage associated with `model`."""
     if Int(model) == 0:
         return
     model[].gguf.free()
@@ -642,6 +661,7 @@ def llama_model_free(model: llama_model_p):
     model.unsafe_free()
 
 def llama_free_model(model: llama_model_p):
+    """ Deprecated alias for `llama_model_free`."""
     llama_model_free(model)
 
 # ─── Context Lifecycle API ───────────────────────────────────────────────────
@@ -661,10 +681,11 @@ def llama_new_context_with_model(
         model: llama_model_p,
         params: llama_context_params,
     ) -> llama_context_p:
+    """ Deprecated alias for `llama_init_from_model`."""
     return llama_init_from_model(model, params)
 
 def llama_free(ctx: llama_context_p):
-    """Free context activations, KV cache, and thread pool."""
+    """ Free context activations, KV cache, and thread pool."""
     if Int(ctx) == 0:
         return
     ctx[].deinit_storage()
@@ -972,23 +993,28 @@ def llama_get_embeddings(ctx: llama_context_p) -> FloatPtr:
 # ─── KV Cache API ────────────────────────────────────────────────────────────
 
 def llama_kv_cache_clear(ctx: llama_context_p):
+    """ Clear all entries in the context KV cache."""
     if Int(ctx) != 0:
         ctx[].kv_cache.clear()
 
 def llama_kv_cache_seq_rm(ctx: llama_context_p, seq_id: llama_seq_id, p0: llama_pos, p1: llama_pos) -> Bool:
+    """ Remove KV cache slots for `seq_id` within `[p0, p1)`."""
     if Int(ctx) == 0:
         return False
     return ctx[].kv_cache.seq_rm(seq_id, p0, p1)
 
 def llama_kv_cache_seq_cp(ctx: llama_context_p, seq_id_src: llama_seq_id, seq_id_dst: llama_seq_id, p0: llama_pos, p1: llama_pos):
+    """ Copy KV cache slots from `seq_id_src` to `seq_id_dst` over `[p0, p1)`."""
     if Int(ctx) != 0:
         ctx[].kv_cache.seq_cp(seq_id_src, seq_id_dst, p0, p1)
 
 def llama_kv_cache_seq_keep(ctx: llama_context_p, seq_id: llama_seq_id):
+    """ Evict all KV cache slots except those belonging to `seq_id`."""
     if Int(ctx) != 0:
         ctx[].kv_cache.seq_keep(seq_id)
 
 def llama_kv_cache_seq_add(ctx: llama_context_p, seq_id: llama_seq_id, p0: llama_pos, p1: llama_pos, delta: llama_pos):
+    """ Shift cached token positions for `seq_id` in `[p0, p1)` by `delta`."""
     if Int(ctx) != 0:
         ctx[].kv_cache.seq_add(seq_id, p0, p1, delta)
 
@@ -1131,59 +1157,69 @@ def llama_state_set_data(ctx: llama_context_p, src: BytePtr, size: UInt64) -> UI
 
 @always_inline
 def llama_model_n_params(model: llama_model_p) -> UInt64:
+    """ Return total parameter count of `model`."""
     if Int(model) == 0:
         return 0
     return model[].n_params
 
 @always_inline
 def llama_model_size(model: llama_model_p) -> UInt64:
+    """ Return total tensor storage size in bytes for `model`."""
     if Int(model) == 0:
         return 0
     return model[].total_bytes
 
 @always_inline
 def llama_model_n_embd(model: llama_model_p) -> Int32:
+    """ Return hidden embedding dimension of `model`."""
     if Int(model) == 0:
         return 0
     return Int32(model[].config.hidden_dim)
 
 @always_inline
 def llama_model_n_layer(model: llama_model_p) -> Int32:
+    """ Return number of transformer layers in `model`."""
     if Int(model) == 0:
         return 0
     return Int32(model[].config.n_layers)
 
 @always_inline
 def llama_model_n_head(model: llama_model_p) -> Int32:
+    """ Return number of attention query heads in `model`."""
     if Int(model) == 0:
         return 0
     return Int32(model[].config.n_heads)
 
 @always_inline
 def llama_model_n_head_kv(model: llama_model_p) -> Int32:
+    """ Return number of key/value attention heads in `model`."""
     if Int(model) == 0:
         return 0
     return Int32(model[].config.n_kv_heads)
 
 @always_inline
 def llama_model_n_ctx_train(model: llama_model_p) -> Int32:
+    """ Return maximum training context length of `model`."""
     if Int(model) == 0:
         return 0
     return Int32(model[].config.max_seq_len)
 
 @always_inline
 def llama_model_n_vocab(model: llama_model_p) -> Int32:
+    """ Return vocabulary size of `model`."""
     if Int(model) == 0:
         return 0
     return Int32(model[].config.vocab_size)
 
 @always_inline
 def llama_model_rope_freq_scale_train(model: llama_model_p) -> Float32:
+    """ Return training RoPE frequency scaling factor of `model`."""
     if Int(model) == 0:
         return 1.0
     return model[].config.rope_freq_scale
 
 def llama_model_desc(model: llama_model_p) -> String:
+    """ Return a formatted summary string describing `model` architecture and quantization."""
     if Int(model) == 0:
         return "null"
     var cfg = model[].config.copy()
@@ -1201,6 +1237,7 @@ def llama_model_desc(model: llama_model_p) -> String:
     )
 
 def llama_model_meta_val_str(model: llama_model_p, key: String) -> String:
+    """ Return string representation of GGUF metadata value for `key`."""
     if Int(model) == 0:
         return ""
     var opt = model[].gguf.metadata.find(key)
@@ -1218,24 +1255,28 @@ def llama_model_meta_val_str(model: llama_model_p, key: String) -> String:
 
 @always_inline
 def llama_model_meta_count(model: llama_model_p) -> Int32:
+    """ Return number of metadata key-value entries in `model`."""
     if Int(model) == 0:
         return 0
     return Int32(len(model[].gguf.metadata))
 
 @always_inline
 def llama_model_has_encoder(model: llama_model_p) -> Bool:
+    """ Return True if `model` uses an encoder architecture."""
     if Int(model) == 0:
         return False
     return model[].config.arch == "t5"
 
 @always_inline
 def llama_model_has_decoder(model: llama_model_p) -> Bool:
+    """ Return True if `model` includes an autoregressive decoder."""
     if Int(model) == 0:
         return False
     return True
 
 @always_inline
 def llama_model_is_recurrent(model: llama_model_p) -> Bool:
+    """ Return True if `model` uses a recurrent state-space architecture."""
     if Int(model) == 0:
         return False
     var arch = model[].config.arch

@@ -47,6 +47,7 @@ struct ForecastResult(Movable):
             horizon: Int,
             config: TimestralConfig,
         ):
+        """ Allocate a forecast result tensor of shape `[batch_size, n_targets, horizon, n_quantiles]`."""
         self.batch_size = batch_size
         self.n_targets = n_targets
         self.horizon = horizon
@@ -61,6 +62,7 @@ struct ForecastResult(Movable):
         self.owns_memory = True
 
     def free(mut self):
+        """ Free the owned quantile output buffer."""
         if self.owns_memory and Int(self.data) != 0:
             self.data.unsafe_free()
             self.data = null_ptr[Float32]()
@@ -73,6 +75,7 @@ struct ForecastResult(Movable):
 
     @always_inline
     def set(mut self, b: Int, v: Int, h: Int, q_idx: Int, val: Float32):
+        """ Store forecast value `val` at batch `b`, target `v`, horizon `h`, and knot `q_idx`."""
         var idx = ((b * self.n_targets + v) * self.horizon + h) * self.n_quantiles + q_idx
         self.data[unsafe_offset=idx] = val
 
@@ -127,9 +130,11 @@ struct TimestralForecaster(Movable):
 
     @staticmethod
     def from_gguf(path: String, max_rows: Int = 16, max_patches: Int = 128) raises -> Self:
+        """ Load a `TimestralForecaster` directly from a GGUF file path."""
         return Self(path, max_rows=max_rows, max_patches=max_patches)
 
     def free(mut self):
+        """ Release pre-allocated `TimestralState` scratchpad buffers."""
         self.state.free()
 
     def forecast_batch(mut self, mut batch: TimeSeriesBatch) raises -> ForecastResult:

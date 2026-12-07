@@ -59,7 +59,7 @@ def write_synthetic_ministral3_gguf(
     beta_slow: Float32 = 1.0,
     tie_embeddings: Bool = True,
 ) raises:
-    """Write a synthetic GGUF v3 file representing Ministral 3 3B architecture."""
+    """ Write a synthetic GGUF v3 file representing Ministral 3 3B architecture."""
     var buf = List[UInt8]()
 
     var n_kv: UInt64 = 19

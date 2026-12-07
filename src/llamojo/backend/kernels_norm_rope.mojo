@@ -1,4 +1,5 @@
-""" Fused Normalization, Residual Connections, and Rotary Positional Embeddings (RoPE).\n
+""" Fused Normalization, Residual Connections, and Rotary Positional Embeddings (RoPE).
+
 Consolidates and modernizes:
 - MojoLlama/src/mojollama/kernels/fused_kernels.mojo
 - MojoLlama/src/mojollama/mojo_engine/rope_kv_cache.mojo

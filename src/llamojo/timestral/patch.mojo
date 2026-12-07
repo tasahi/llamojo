@@ -1,4 +1,5 @@
-""" Time-Series Patchification, Causal Normalization, and Missingness Processing (`src/llamojo/timestral/patch.mojo`).\n
+""" Time-Series Patchification, Causal Normalization, and Missingness Processing (`src/llamojo/timestral/patch.mojo`).
+
 Implements Phase 2 of the Timestral Engine:
 1. `TimeSeriesBatch`: Multi-variate input container holding targets, past covariates,
    and known-future covariates with NaN-aware observation checking.
@@ -28,7 +29,7 @@ comptime ROLE_KNOWN_COV: Int = 2
 # ─── Time-Series Input Batch Container ───────────────────────────────────────
 
 struct TimeSeriesBatch(Movable):
-    """Container for multi-variate time-series inputs: Targets and Covariates."""
+    """ Container for multi-variate time-series inputs: Targets and Covariates."""
     var batch_size: Int
     var n_targets: Int
     var t_context: Int
@@ -109,6 +110,7 @@ struct TimeSeriesBatch(Movable):
         return b^
 
     def free(mut self):
+        """ Free owned target and covariate buffers."""
         if self.owns_memory:
             if Int(self.context_ptr) != 0:
                 self.context_ptr.unsafe_free()
@@ -127,31 +129,37 @@ struct TimeSeriesBatch(Movable):
 
     @always_inline
     def get_target(self, b: Int, v: Int, t: Int) -> Float32:
+        """ Read target value at batch `b`, variate `v`, and timestep `t`."""
         var idx = (b * self.n_targets + v) * self.t_context + t
         return self.context_ptr[unsafe_offset=idx]
 
     @always_inline
     def set_target(mut self, b: Int, v: Int, t: Int, val: Float32):
+        """ Write target value `val` at batch `b`, variate `v`, and timestep `t`."""
         var idx = (b * self.n_targets + v) * self.t_context + t
         self.context_ptr[unsafe_offset=idx] = val
 
     @always_inline
     def get_past_cov(self, b: Int, v: Int, t: Int) -> Float32:
+        """ Read past-only covariate value at batch `b`, variate `v`, and timestep `t`."""
         var idx = (b * self.n_past_cov + v) * self.t_context + t
         return self.past_cov_ptr[unsafe_offset=idx]
 
     @always_inline
     def set_past_cov(mut self, b: Int, v: Int, t: Int, val: Float32):
+        """ Write past-only covariate `val` at batch `b`, variate `v`, and timestep `t`."""
         var idx = (b * self.n_past_cov + v) * self.t_context + t
         self.past_cov_ptr[unsafe_offset=idx] = val
 
     @always_inline
     def get_known_cov(self, b: Int, v: Int, t: Int) -> Float32:
+        """ Read known-future covariate value at batch `b`, variate `v`, and timestep `t`."""
         var idx = (b * self.n_known_cov + v) * (self.t_context + self.t_horizon) + t
         return self.known_cov_ptr[unsafe_offset=idx]
 
     @always_inline
     def set_known_cov(mut self, b: Int, v: Int, t: Int, val: Float32):
+        """ Write known-future covariate `val` at batch `b`, variate `v`, and timestep `t`."""
         var idx = (b * self.n_known_cov + v) * (self.t_context + self.t_horizon) + t
         self.known_cov_ptr[unsafe_offset=idx] = val
 
@@ -205,6 +213,7 @@ struct CausalPatchStats(Movable):
     var scale: FloatPtr
 
     def __init__(out self, n_patches: Int):
+        """ Allocate per-patch location and scale arrays initialized to (0.0, 1.0)."""
         self.n_patches = n_patches
         self.loc = unsafe_alloc[Float32](n_patches)
         self.scale = unsafe_alloc[Float32](n_patches)
@@ -213,6 +222,7 @@ struct CausalPatchStats(Movable):
             self.scale[unsafe_offset=i] = 1.0
 
     def free(mut self):
+        """ Free per-patch location and scale arrays."""
         if Int(self.loc) != 0:
             self.loc.unsafe_free()
             self.loc = null_ptr[Float32]()
@@ -272,6 +282,7 @@ struct PatchBuffer(Movable):
     var scale_data: FloatPtr
 
     def __init__(out self, n_rows: Int, n_patches: Int, patch_size: Int = 32):
+        """ Allocate packed patch vectors and per-patch normalization stats buffers."""
         self.n_rows = n_rows
         self.n_patches = n_patches
         self.patch_size = patch_size
@@ -289,6 +300,7 @@ struct PatchBuffer(Movable):
             self.scale_data[unsafe_offset=i] = 1.0
 
     def free(mut self):
+        """ Free packed patch data and normalization stat buffers."""
         if Int(self.packed_data) != 0:
             self.packed_data.unsafe_free()
             self.packed_data = null_ptr[Float32]()
@@ -301,19 +313,23 @@ struct PatchBuffer(Movable):
 
     @always_inline
     def patch_ptr(self, r: Int, p: Int) -> FloatPtr:
+        """ Return pointer to packed 64-dim vector for row `r` and patch `p`."""
         var offset = (r * self.n_patches + p) * self.in_dim
         return self.packed_data.unsafe_offset(offset)
 
     @always_inline
     def get_loc(self, r: Int, p: Int) -> Float32:
+        """ Return causal running mean for row `r` and patch `p`."""
         return self.loc_data[unsafe_offset=r * self.n_patches + p]
 
     @always_inline
     def get_scale(self, r: Int, p: Int) -> Float32:
+        """ Return causal running scale for row `r` and patch `p`."""
         return self.scale_data[unsafe_offset=r * self.n_patches + p]
 
     @always_inline
     def set_stat(mut self, r: Int, p: Int, loc: Float32, scale: Float32):
+        """ Store causal mean `loc` and `scale` for row `r` and patch `p`."""
         var idx = r * self.n_patches + p
         self.loc_data[unsafe_offset=idx] = loc
         self.scale_data[unsafe_offset=idx] = scale
@@ -337,7 +353,8 @@ def forward_patch_proj(
         d_model: Int,
         in_dim: Int = 64,
     ):
-    """ Execute the patch projection ResidualBlock: output(silu(hidden(x))) + residual(x).\n
+    """ Execute the patch projection ResidualBlock: output(silu(hidden(x))) + residual(x).
+
     Matches upstream layers.ResidualBlock(input_dims=64, hidden_dims=4*d_model, output_dims=d_model).
     """
     var hidden_dims = 4 * d_model
@@ -380,6 +397,7 @@ struct EmbeddedTokens(Movable):
     var data: FloatPtr
 
     def __init__(out self, n_rows: Int, n_patches: Int, d_model: Int):
+        """ Allocate embedded patch token tensor of shape `[n_rows, n_patches, d_model]`."""
         self.n_rows = n_rows
         self.n_patches = n_patches
         self.d_model = d_model
@@ -388,12 +406,14 @@ struct EmbeddedTokens(Movable):
         unsafe_memset_zero(self.data, total)
 
     def free(mut self):
+        """ Free the embedded token data buffer."""
         if Int(self.data) != 0:
             self.data.unsafe_free()
             self.data = null_ptr[Float32]()
 
     @always_inline
     def token_ptr(self, r: Int, p: Int) -> FloatPtr:
+        """ Return pointer to the `d_model`-dim embedding for row `r` and patch `p`."""
         var offset = (r * self.n_patches + p) * self.d_model
         return self.data.unsafe_offset(offset)
 
@@ -404,10 +424,12 @@ struct PatchifyResult(Movable):
     var patch_buf: PatchBuffer
 
     def __init__(out self, var tokens: EmbeddedTokens, var patch_buf: PatchBuffer):
+        """ Store embedded tokens alongside their causal patch normalization buffer."""
         self.tokens = tokens^
         self.patch_buf = patch_buf^
 
     def free(mut self):
+        """ Free both embedded token and patch normalization buffers."""
         self.tokens.free()
         self.patch_buf.free()
 

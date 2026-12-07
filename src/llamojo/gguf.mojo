@@ -54,14 +54,14 @@ comptime BytePtr = Pointer[UInt8, MutUntrackedOrigin]
 
 @always_inline
 def align_offset(offset: UInt64, alignment: UInt64) -> UInt64:
-    """Align `offset` upward to the next multiple of `alignment`."""
+    """ Align `offset` upward to the next multiple of `alignment`."""
     if alignment == 0:
         return offset
     return ((offset + alignment - 1) // alignment) * alignment
 
 @always_inline
 def _cstr_alloc(s: String) -> BytePtr:
-    """Allocate a null-terminated C string from a Mojo `String`."""
+    """ Allocate a null-terminated C string from a Mojo `String`."""
     var blen = s.byte_length()
     var buf = unsafe_alloc[UInt8](blen + 1)
     var src = s.unsafe_ptr()
@@ -72,22 +72,27 @@ def _cstr_alloc(s: String) -> BytePtr:
 
 @always_inline
 def rd_u8(d: BytePtr, off: Int) -> UInt8:
+    """ Read an unsigned 8-bit integer at byte offset `off`."""
     return d[unsafe_offset=off]
 
 @always_inline
 def rd_i8(d: BytePtr, off: Int) -> Int8:
+    """ Read a signed 8-bit integer at byte offset `off`."""
     return bitcast[DType.int8](d[unsafe_offset=off])
 
 @always_inline
 def rd_u16(d: BytePtr, off: Int) -> UInt16:
+    """ Read a little-endian uint16 at byte offset `off`."""
     return UInt16(d[unsafe_offset=off]) | (UInt16(d[unsafe_offset=off + 1]) << 8)
 
 @always_inline
 def rd_i16(d: BytePtr, off: Int) -> Int16:
+    """ Read a little-endian int16 at byte offset `off`."""
     return bitcast[DType.int16](rd_u16(d, off))
 
 @always_inline
 def rd_u32(d: BytePtr, off: Int) -> UInt32:
+    """ Read a little-endian uint32 at byte offset `off`."""
     return (
         UInt32(d[unsafe_offset=off])
         | (UInt32(d[unsafe_offset=off + 1]) << 8)
@@ -97,29 +102,34 @@ def rd_u32(d: BytePtr, off: Int) -> UInt32:
 
 @always_inline
 def rd_i32(d: BytePtr, off: Int) -> Int32:
+    """ Read a little-endian int32 at byte offset `off`."""
     return bitcast[DType.int32](rd_u32(d, off))
 
 @always_inline
 def rd_f32(d: BytePtr, off: Int) -> Float32:
+    """ Read a little-endian IEEE 754 float32 at byte offset `off`."""
     return Float32(bitcast[DType.float32](rd_u32(d, off)))
 
 @always_inline
 def rd_u64(d: BytePtr, off: Int) -> UInt64:
+    """ Read a little-endian uint64 at byte offset `off`."""
     var lo = UInt64(rd_u32(d, off))
     var hi = UInt64(rd_u32(d, off + 4))
     return lo | (hi << 32)
 
 @always_inline
 def rd_i64(d: BytePtr, off: Int) -> Int64:
+    """ Read a little-endian int64 at byte offset `off`."""
     return bitcast[DType.int64](rd_u64(d, off))
 
 @always_inline
 def rd_f64(d: BytePtr, off: Int) -> Float64:
+    """ Read a little-endian IEEE 754 float64 at byte offset `off`."""
     return Float64(bitcast[DType.float64](rd_u64(d, off)))
 
 @always_inline
 def rd_string(d: BytePtr, mut pos: Int, max_len: Int) -> String:
-    """Read a GGUF length-prefixed UTF-8 string (uint64 byte length + bytes)."""
+    """ Read a GGUF length-prefixed UTF-8 string (uint64 byte length + bytes)."""
     if pos + 8 > max_len:
         return String("")
     var slen = Int(rd_u64(d, pos))
@@ -134,7 +144,7 @@ def rd_string(d: BytePtr, mut pos: Int, max_len: Int) -> String:
 
 @always_inline
 def scalar_type_byte_size(vtype: UInt32) -> Int:
-    """Return byte size of a fixed-width GGUF scalar type (0 if variable)."""
+    """ Return byte size of a fixed-width GGUF scalar type (0 if variable)."""
     if vtype == GGUFValueType.UINT8 or vtype == GGUFValueType.INT8 or vtype == GGUFValueType.BOOL:
         return 1
     elif vtype == GGUFValueType.UINT16 or vtype == GGUFValueType.INT16:
@@ -148,7 +158,7 @@ def scalar_type_byte_size(vtype: UInt32) -> Int:
 # ─── GGUF Metadata Value Variant & Tensor Descriptor ─────────────────────────
 
 struct GGUFValue(Copyable, Movable):
-    """Typed GGUF metadata value supporting scalars and arrays."""
+    """ Typed GGUF metadata value supporting scalars and arrays."""
     var vtype: UInt32
     var int_val: Int64
     var float_val: Float64
@@ -160,6 +170,7 @@ struct GGUFValue(Copyable, Movable):
     var float_arr: List[Float32]
 
     def __init__(out self):
+        """ Initialize an empty GGUF metadata value."""
         self.vtype = GGUFValueType.UINT32
         self.int_val = 0
         self.float_val = 0.0
@@ -172,6 +183,7 @@ struct GGUFValue(Copyable, Movable):
 
     @staticmethod
     def from_int(vtype: UInt32, val: Int64) -> Self:
+        """ Construct a GGUF integer metadata value."""
         var v = Self()
         v.vtype = vtype
         v.int_val = val
@@ -181,6 +193,7 @@ struct GGUFValue(Copyable, Movable):
 
     @staticmethod
     def from_float(vtype: UInt32, val: Float64) -> Self:
+        """ Construct a GGUF floating-point metadata value."""
         var v = Self()
         v.vtype = vtype
         v.float_val = val
@@ -189,6 +202,7 @@ struct GGUFValue(Copyable, Movable):
 
     @staticmethod
     def from_bool(val: Bool) -> Self:
+        """ Construct a GGUF boolean metadata value."""
         var v = Self()
         v.vtype = GGUFValueType.BOOL
         v.bool_val = val
@@ -197,13 +211,14 @@ struct GGUFValue(Copyable, Movable):
 
     @staticmethod
     def from_string(val: String) -> Self:
+        """ Construct a GGUF string metadata value."""
         var v = Self()
         v.vtype = GGUFValueType.STRING
         v.str_val = val
         return v^
 
 struct GGUFTensorInfo(Copyable, Movable):
-    """Descriptor and bound memory pointer for a single GGUF tensor."""
+    """ Descriptor and bound memory pointer for a single GGUF tensor."""
     var name: String
     var n_dims: Int
     var dims: List[UInt64]
@@ -213,13 +228,13 @@ struct GGUFTensorInfo(Copyable, Movable):
     var n_elements: UInt64      # Product of dimensions
     var data_ptr: BytePtr       # Direct pointer into mmap region or heap buffer
 
-    def __init__(
-        out self,
-        name: String,
-        var dims: List[UInt64],
-        dtype: UInt32,
-        offset: UInt64,
-    ):
+    def __init__( out self,
+            name: String,
+            var dims: List[UInt64],
+            dtype: UInt32,
+            offset: UInt64,
+        ):
+        """ Initialize tensor metadata and compute total elements and byte size."""
         self.name = name
         self.n_dims = len(dims)
         var ne: UInt64 = 1
@@ -233,7 +248,7 @@ struct GGUFTensorInfo(Copyable, Movable):
         self.data_ptr = null_ptr[UInt8]()
 
     def as_matrix(self) -> Matrix:
-        """Return a non-owning `llama2.Matrix` view over an FP32 tensor."""
+        """ Return a non-owning `llama2.Matrix` view over an FP32 tensor."""
         var m_dims = List[Int]()
         # GGUF stores dimensions in column-major order (ne[0] is innermost contiguous row width).
         # Reverse dimensions when mehr than 1D so Matrix[row, col] indexes row * ne[0] + col.
@@ -248,7 +263,7 @@ struct GGUFTensorInfo(Copyable, Movable):
 # ─── GGUFContext: Zero-Copy In-Place Parser & mmap Loader ────────────────────
 
 struct GGUFContext(Movable):
-    """Parsed GGUF file context with metadata KV map and mmap-bound tensors."""
+    """ Parsed GGUF file context with metadata KV map and mmap-bound tensors."""
     var path: String
     var version: UInt32
     var alignment: UInt64
@@ -264,6 +279,7 @@ struct GGUFContext(Movable):
     var fd: Int32
 
     def __init__(out self):
+        """ Initialize an empty unmapped `GGUFContext`."""
         self.path = ""
         self.version = GGUF_VERSION
         self.alignment = GGUF_DEFAULT_ALIGNMENT
@@ -279,12 +295,14 @@ struct GGUFContext(Movable):
         self.fd = -1
 
     def get_string(self, key: String, default: String = "") -> String:
+        """ Look up string metadata `key`, returning `default` if absent."""
         var opt = self.metadata.find(key)
         if opt:
             return opt.value().str_val
         return default
 
     def get_int(self, key: String, default: Int = 0) -> Int:
+        """ Look up integer metadata `key`, returning `default` if absent."""
         var opt = self.metadata.find(key)
         if opt:
             if opt.value().vtype == GGUFValueType.ARRAY:
@@ -294,49 +312,57 @@ struct GGUFContext(Movable):
         return default
 
     def get_float(self, key: String, default: Float32 = 0.0) -> Float32:
+        """ Look up float metadata `key`, returning `default` if absent."""
         var opt = self.metadata.find(key)
         if opt:
             return Float32(opt.value().float_val)
         return default
 
     def get_bool(self, key: String, default: Bool = False) -> Bool:
+        """ Look up boolean metadata `key`, returning `default` if absent."""
         var opt = self.metadata.find(key)
         if opt:
             return opt.value().bool_val
         return default
 
     def has_key(self, key: String) -> Bool:
+        """ Return True if metadata `key` is present."""
         return key in self.metadata
 
     def has_tensor(self, name: String) -> Bool:
+        """ Return True if tensor `name` exists in this GGUF file."""
         return name in self.tensor_map
 
     def get_tensor(self, name: String) raises -> GGUFTensorInfo:
+        """ Return a copy of `GGUFTensorInfo` for `name`, raising if missing."""
         var idx_opt = self.tensor_map.find(name)
         if not idx_opt:
             raise Error("Tensor not found in GGUF: " + name)
         return self.tensors[idx_opt.value()].copy()
 
     def get_tensor_ptr(self, name: String) -> BytePtr:
+        """ Return raw data pointer for tensor `name`, or null if missing."""
         var idx_opt = self.tensor_map.find(name)
         if not idx_opt:
             return null_ptr[UInt8]()
         return self.tensors[idx_opt.value()].data_ptr
 
     def total_tensor_bytes(self) -> UInt64:
+        """ Return sum of byte sizes across all tensors in the GGUF file."""
         var total: UInt64 = 0
         for i in range(len(self.tensors)):
             total += self.tensors[i].size_bytes
         return total
 
     def total_parameters(self) -> UInt64:
+        """ Return total scalar parameter count across all tensors."""
         var total: UInt64 = 0
         for i in range(len(self.tensors)):
             total += self.tensors[i].n_elements
         return total
 
     def build_model_config(self) -> ModelConfig:
-        """Populate a runtime `ModelConfig` from GGUF metadata keys."""
+        """ Populate a runtime `ModelConfig` from GGUF metadata keys."""
         var cfg = ModelConfig()
         var arch = self.get_string("general.architecture", "llama")
         cfg.arch = arch
@@ -422,7 +448,7 @@ struct GGUFContext(Movable):
         return cfg^
 
     def free(mut self):
-        """Unmap or free backing memory and close file descriptor."""
+        """ Unmap or free backing memory and close file descriptor."""
         if self.owns_memory and Int(self.raw_base) != 0:
             if self.is_mmapped:
                 _ = external_call["munmap", Int32](self.raw_base, Int(self.file_size))
@@ -436,7 +462,7 @@ struct GGUFContext(Movable):
             self.fd = -1
 
 def _parse_kv_value(d: BytePtr, mut p: Int, max_len: Int, vtype: UInt32) raises -> GGUFValue:
-    """Parse a single GGUF KV value at byte offset `p`."""
+    """ Parse a single GGUF KV value at byte offset `p`."""
     if vtype == GGUFValueType.UINT8:
         var v = Int64(rd_u8(d, p))
         p += 1
@@ -524,13 +550,13 @@ def _parse_kv_value(d: BytePtr, mut p: Int, max_len: Int, vtype: UInt32) raises 
         raise Error("Unknown GGUF value type: " + String(vtype))
 
 def gguf_load_from_file(
-    path: String,
-    use_mmap: Bool = True,
-    use_mlock: Bool = False,
-    vocab_only: Bool = False,
-    check_tensors: Bool = True,
-) raises -> GGUFContext:
-    """Parse a GGUF v2/v3 file and bind all tensor pointers in pure Mojo."""
+        path: String,
+        use_mmap: Bool = True,
+        use_mlock: Bool = False,
+        vocab_only: Bool = False,
+        check_tensors: Bool = True,
+    ) raises -> GGUFContext:
+    """ Parse a GGUF v2/v3 file and bind all tensor pointers in pure Mojo."""
     var cpath = _cstr_alloc(path)
     var fd = external_call["open64", Int32](cpath, O_RDONLY)
     cpath.unsafe_free()
@@ -674,6 +700,7 @@ def gguf_load_from_file(
 
 @always_inline
 def _append_u32(mut buf: List[UInt8], v: UInt32):
+    """ Append a little-endian uint32 to `buf`."""
     buf.append(UInt8(v & 0xFF))
     buf.append(UInt8((v >> 8) & 0xFF))
     buf.append(UInt8((v >> 16) & 0xFF))
@@ -681,15 +708,18 @@ def _append_u32(mut buf: List[UInt8], v: UInt32):
 
 @always_inline
 def _append_u64(mut buf: List[UInt8], v: UInt64):
+    """ Append a little-endian uint64 to `buf`."""
     _append_u32(buf, UInt32(v & 0xFFFFFFFF))
     _append_u32(buf, UInt32((v >> 32) & 0xFFFFFFFF))
 
 @always_inline
 def _append_f32(mut buf: List[UInt8], v: Float32):
+    """ Append a little-endian IEEE 754 float32 to `buf`."""
     _append_u32(buf, bitcast[DType.uint32](v))
 
 @always_inline
 def _append_string(mut buf: List[UInt8], s: String):
+    """ Append a GGUF length-prefixed UTF-8 string to `buf`."""
     var blen = s.byte_length()
     _append_u64(buf, UInt64(blen))
     var ptr = s.unsafe_ptr()
@@ -707,7 +737,7 @@ def write_synthetic_gguf(
     n_layers: Int = 2,
     vocab_size: Int = 32,
 ) raises:
-    """Write a complete, spec-compliant GGUF v3 model file for testing."""
+    """ Write a complete, spec-compliant GGUF v3 model file for testing."""
     var buf = List[UInt8]()
 
     # Header: magic(4) + version(4) + n_tensors(8) + n_kv(8)

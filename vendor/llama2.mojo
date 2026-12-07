@@ -1,1 +1,1 @@
-/mnt/c/Documents/Mojo/llama2.mojo
+../../../llama2.mojo

@@ -29,7 +29,7 @@ from llama2 import (
 
 @always_inline
 def free_matrix(mut m: Matrix):
-    """Explicitly free heap memory owned by a `llama2.Matrix`."""
+    """ Explicitly free heap memory owned by a `llama2.Matrix`."""
     if m.allocated == 1:
         m.data.unsafe_free()
         m.allocated = 0
@@ -37,7 +37,7 @@ def free_matrix(mut m: Matrix):
 # ─── Model-Agnostic Sense-Reversing Spin-Barrier Pool for GGUF Models ────────
 
 struct LlamaPoolShared:
-    """Shared synchronization and scratchpad state across worker threads.
+    """ Shared synchronization and scratchpad state across worker threads.
 
     Generalizes `llama2.PoolShared` so it can be initialized directly from runtime
     `workers` and `dim` without requiring a `llama2.c` `ForwardArgs` struct.
@@ -51,6 +51,7 @@ struct LlamaPoolShared:
     var q8_dim: Int
 
     def __init__(out self, workers: Int, dim: Int):
+        """ Allocate per-worker scratchpads and Q8_K activation buffers."""
         self.workers = max(1, workers)
         self.bar_count = Atomic[Int](0)
         self.bar_gen = Atomic[Int](0)
@@ -66,7 +67,7 @@ comptime LlamaPoolSharedPtr = Pointer[LlamaPoolShared, MutUntrackedOrigin]
 
 @always_inline
 def llama_barrier(sh: LlamaPoolSharedPtr):
-    """Sense-reversing atomic spin barrier across all workers (~4 us latency).
+    """ Sense-reversing atomic spin barrier across all workers (~4 us latency).
 
     Identical algorithm to `llama2.barrier(sh: PoolSharedPtr)`, operating on
     `LlamaPoolSharedPtr`. No-op when `workers == 1`.
@@ -84,31 +85,32 @@ def llama_barrier(sh: LlamaPoolSharedPtr):
             spins += 1
 
 struct LlamaWorkerPool(Movable):
-    """Persistent spin-barrier worker pool controller for `llamojo` contexts."""
+    """ Persistent spin-barrier worker pool controller for `llamojo` contexts."""
     var workers: Int
     var sh: LlamaPoolSharedPtr
     var initialized: Bool
 
     def __init__(out self, workers: Int = 0, dim: Int = 4096):
-        var hw_cores = max(1, num_logical_cores())
-        var actual_workers = workers if workers > 0 else hw_cores
-        self.workers = max(1, actual_workers)
+        """ Initialize worker pool clamped to performance cores (`num_performance_cores`) and scratch `dim`."""
+        var max_rt_workers = max(1, num_performance_cores())
+        var requested = workers if workers > 0 else max_rt_workers
+        self.workers = max(1, min(requested, max_rt_workers))
         self.sh = unsafe_alloc[LlamaPoolShared](1)
         self.sh.unsafe_write(LlamaPoolShared(self.workers, dim))
         self.initialized = True
 
     @always_inline
     def worker_scratch(self, wid: Int) -> BufferPtrFloat32:
-        """Return pointer to worker `wid`'s private `xbp_dim` Float32 scratch slice."""
+        """ Return pointer to worker `wid`'s private `xbp_dim` Float32 scratch slice."""
         return self.sh[].xbp.unsafe_offset(wid * self.sh[].xbp_dim)
 
     @always_inline
     def sync(self):
-        """Synchronize all workers at a sense-reversing barrier."""
+        """ Synchronize all workers at a sense-reversing barrier."""
         llama_barrier(self.sh)
 
     def resize_scratch(mut self, dim: Int):
-        """Ensure per-worker scratchpad has at least `dim` Float32 elements."""
+        """ Ensure per-worker scratchpad has at least `dim` Float32 elements."""
         if not self.initialized or dim <= self.sh[].xbp_dim:
             return
         self.sh[].xbp.unsafe_free()
@@ -117,7 +119,7 @@ struct LlamaWorkerPool(Movable):
         unsafe_memset_zero(self.sh[].xbp, self.workers * dim)
 
     def free(mut self):
-        """Release heap allocations owned by this worker pool."""
+        """ Release heap allocations owned by this worker pool."""
         if self.initialized:
             self.sh[].xbp.unsafe_free()
             if Int(self.sh[].q8_act) != 0:

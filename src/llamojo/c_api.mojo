@@ -1,4 +1,5 @@
-""" C-ABI Export Bridge for llamojo (`libllamojo.so`).\n
+""" C-ABI Export Bridge for llamojo (`libllamojo.so`).
+
 Exposes standard C-compatible symbols conforming to the llama.h ABI:
 - Backend lifecycle (llama_backend_init, llama_backend_free)
 - Model lifecycle and reflection (llama_model_load_from_file, llama_model_free, llama_model_n_vocab, etc.)
@@ -17,6 +18,11 @@ from llamojo import (
     llama_seq_id,
     llama_backend_init as _backend_init,
     llama_backend_free as _backend_free,
+    llama_time_us as _time_us,
+    llama_max_devices as _max_devices,
+    llama_supports_mmap as _supports_mmap,
+    llama_supports_mlock as _supports_mlock,
+    llama_supports_gpu_offload as _supports_gpu_offload,
     llama_model_default_params as _model_default_params,
     llama_context_default_params as _context_default_params,
     llama_model_load_from_file as _model_load_from_file,
@@ -64,8 +70,12 @@ from llamojo import (
     llama_lora_adapter,
     llama_lora_adapter_p,
     llama_lora_adapter_init as _lora_adapter_init,
+    llama_lora_adapter_set as _lora_adapter_set,
     llama_lora_adapter_free as _lora_adapter_free,
     llama_adapter_lora_apply as _adapter_lora_apply,
+    numa_is_available as _numa_is_available,
+    numa_node_count as _numa_node_count,
+    numa_pin_thread as _numa_pin_thread,
     llama_vocab,
     llama_vocab_p,
     llama_tokenize as _tokenize,
@@ -104,6 +114,7 @@ comptime BatchPtr = Pointer[llama_batch, MutUntrackedOrigin]
 
 @always_inline
 def _cstr_to_string(cstr: BytePtr) -> String:
+    """ Convert a null-terminated C byte pointer into a Mojo `String`."""
     var length: Int = 0
     while cstr[unsafe_offset=length] != 0:
         length += 1
@@ -123,6 +134,46 @@ def llama_backend_init() abi("c"):
 def llama_backend_free() abi("c"):
     """ Release global backend resources."""
     _backend_free()
+
+@export
+def llama_time_us() abi("c") -> Int64:
+    """ Return current monotonic timestamp in microseconds."""
+    return _time_us()
+
+@export
+def llama_max_devices() abi("c") -> Int64:
+    """ Return number of available compute devices."""
+    return Int64(_max_devices())
+
+@export
+def llama_supports_mmap() abi("c") -> Bool:
+    """ Return True if memory-mapped model loading is supported."""
+    return _supports_mmap()
+
+@export
+def llama_supports_mlock() abi("c") -> Bool:
+    """ Return True if memory locking (`mlock`) is supported."""
+    return _supports_mlock()
+
+@export
+def llama_supports_gpu_offload() abi("c") -> Bool:
+    """ Return False on pure-CPU builds."""
+    return _supports_gpu_offload()
+
+@export
+def llama_numa_is_available() abi("c") -> Bool:
+    """ Return True if multi-core NUMA support is available."""
+    return _numa_is_available()
+
+@export
+def llama_numa_node_count() abi("c") -> Int32:
+    """ Return estimated number of NUMA nodes."""
+    return Int32(_numa_node_count())
+
+@export
+def llama_numa_pin_thread(core_id: Int32) abi("c") -> Bool:
+    """ Pin the calling thread to `core_id` for NUMA locality."""
+    return _numa_pin_thread(Int(core_id))
 
 # ─── Model Lifecycle & Reflection ─────────────────────────────────────────────
 
@@ -145,30 +196,35 @@ def llama_model_free(model: llama_model_p) abi("c"):
 
 @export
 def llama_model_n_vocab(model: llama_model_p) abi("c") -> Int32:
+    """ Return the vocabulary size of `model`."""
     if Int(model) == 0:
         return 0
     return _model_n_vocab(model)
 
 @export
 def llama_model_n_ctx_train(model: llama_model_p) abi("c") -> Int32:
+    """ Return the training context length of `model`."""
     if Int(model) == 0:
         return 0
     return _model_n_ctx_train(model)
 
 @export
 def llama_model_n_embd(model: llama_model_p) abi("c") -> Int32:
+    """ Return the hidden embedding dimension of `model`."""
     if Int(model) == 0:
         return 0
     return _model_n_embd(model)
 
 @export
 def llama_model_n_layer(model: llama_model_p) abi("c") -> Int32:
+    """ Return the transformer layer count of `model`."""
     if Int(model) == 0:
         return 0
     return _model_n_layer(model)
 
 @export
 def llama_model_n_head(model: llama_model_p) abi("c") -> Int32:
+    """ Return the attention head count of `model`."""
     if Int(model) == 0:
         return 0
     return _model_n_head(model)
@@ -193,22 +249,27 @@ def llama_vocab_free(vocab: llama_vocab_p) abi("c"):
 
 @export
 def llama_vocab_n_tokens(vocab: llama_vocab_p) abi("c") -> Int32:
+    """ Return the total number of tokens in `vocab`."""
     return _vocab_n_tokens(vocab)
 
 @export
 def llama_vocab_bos(vocab: llama_vocab_p) abi("c") -> llama_token:
+    """ Return the beginning-of-sequence token ID for `vocab`."""
     return _vocab_bos(vocab)
 
 @export
 def llama_vocab_eos(vocab: llama_vocab_p) abi("c") -> llama_token:
+    """ Return the end-of-sequence token ID for `vocab`."""
     return _vocab_eos(vocab)
 
 @export
 def llama_vocab_eot(vocab: llama_vocab_p) abi("c") -> llama_token:
+    """ Return the end-of-turn token ID for `vocab`."""
     return _vocab_eot(vocab)
 
 @export
 def llama_vocab_is_eog(vocab: llama_vocab_p, tok: llama_token) abi("c") -> Bool:
+    """ Return True if `tok` is an end-of-generation token in `vocab`."""
     return _vocab_is_eog(vocab, tok)
 
 @export
@@ -343,6 +404,7 @@ def llama_batch_set_token(
 
 @export
 def llama_batch_set_n_tokens(batch: BatchPtr, n_tokens: Int32) abi("c"):
+    """ Set the active token count `n_tokens` on `batch`."""
     if Int(batch) != 0:
         batch[unsafe_offset=0].n_tokens = n_tokens
 
@@ -398,32 +460,39 @@ def llama_state_set_data(ctx: llama_context_p, src: BytePtr, size: UInt64) abi("
 
 @export
 def llama_sampler_chain_init() abi("c") -> llama_sampler_p:
+    """ Allocate and return a new sampler chain handle."""
     var sparams = llama_sampler_chain_default_params()
     return _sampler_chain_init(sparams)
 
 @export
 def llama_sampler_chain_add(chain: llama_sampler_p, smpl: llama_sampler_p) abi("c"):
+    """ Append a sampler stage `smpl` onto `chain`."""
     if Int(chain) != 0 and Int(smpl) != 0:
         _sampler_chain_add(chain, smpl)
 
 @export
 def llama_sampler_init_top_k(k: Int32) abi("c") -> llama_sampler_p:
+    """ Create a Top-K sampler stage."""
     return _sampler_init_top_k(k)
 
 @export
 def llama_sampler_init_top_p(p: Float32, min_keep: Int32 = 1) abi("c") -> llama_sampler_p:
+    """ Create a Nucleus Top-P sampler stage."""
     return _sampler_init_top_p(p, Int(min_keep))
 
 @export
 def llama_sampler_init_temp(t: Float32) abi("c") -> llama_sampler_p:
+    """ Create a temperature scaling sampler stage."""
     return _sampler_init_temp(t)
 
 @export
 def llama_sampler_init_dist(seed: UInt32) abi("c") -> llama_sampler_p:
+    """ Create a seeded categorical distribution sampler stage."""
     return _sampler_init_dist(seed)
 
 @export
 def llama_sampler_init_greedy() abi("c") -> llama_sampler_p:
+    """ Create a greedy argmax sampler stage."""
     return _sampler_init_greedy()
 
 @export
@@ -465,6 +534,7 @@ def llama_sampler_sample_token(
 
 @export
 def llama_sampler_free(smpl: llama_sampler_p) abi("c"):
+    """ Free a sampler or sampler chain handle."""
     if Int(smpl) != 0:
         _sampler_free(smpl)
 
@@ -516,6 +586,11 @@ def llama_lora_adapter_init(path_cstr: BytePtr) abi("c") -> llama_lora_adapter_p
     return _lora_adapter_init(dummy, path)
 
 @export
+def llama_lora_adapter_set(adapter: llama_lora_adapter_p, scale: Float32) abi("c") -> Int32:
+    """ Set the scaling factor on a loaded LoRA adapter."""
+    return _lora_adapter_set(adapter, scale)
+
+@export
 def llama_lora_adapter_free(adapter: llama_lora_adapter_p) abi("c"):
     """ Free a loaded LoRA adapter."""
     if Int(adapter) != 0:
@@ -545,6 +620,7 @@ from llamojo.interop import (
 )
 
 struct llamojo_view(Copyable, Movable):
+    """ C-ABI flat tensor view descriptor matching `LlamojoViewCtypes` in Python."""
     var data: BytePtr
     var dtype: UInt32
     var ndim: Int32
@@ -560,6 +636,7 @@ struct llamojo_view(Copyable, Movable):
     var version_tag: UInt64
 
     def __init__(out self):
+        """ Initialize a zeroed C-ABI tensor view descriptor."""
         self.data = null_ptr[UInt8]()
         self.dtype = 0
         self.ndim = 0
@@ -578,6 +655,7 @@ comptime llamojo_view_p = Pointer[llamojo_view, MutUntrackedOrigin]
 
 @always_inline
 def _fill_c_view(view: TensorMemoryView, out_view: llamojo_view_p, version: UInt64 = 1):
+    """ Populate a `llamojo_view` struct from an internal `TensorMemoryView`."""
     if Int(out_view) == 0:
         return
     out_view[].data = view.data

@@ -48,7 +48,7 @@ def test_timestral_gguf_loading() raises:
     print("  Ensuring synthetic GGUF model exists at: " + path + "...")
     
     # Ensure fresh synthetic test model is generated via conversion tool
-    var cmd = _cstr_alloc("/home/tasahi/miniconda/envs/moj/bin/python tools/convert_timestral_to_gguf.py --synthetic --out " + path + " > /dev/null 2>&1")
+    var cmd = _cstr_alloc("python tools/convert_timestral_to_gguf.py --synthetic --out " + path + " > /dev/null 2>&1")
     _ = external_call["system", Int32](cmd)
 
     print("  Testing GGUF loading from: " + path + "...")

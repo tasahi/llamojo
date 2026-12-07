@@ -1,4 +1,4 @@
-"""Converter utility: Hugging Face Safetensors checkpoint directory to GGUF format."""
+""" Converter utility: Hugging Face Safetensors checkpoint directory to GGUF format."""
 
 from __future__ import annotations
 
@@ -39,11 +39,13 @@ GGML_TYPE_Q8_0 = 8
 
 
 def _align_offset(offset: int, alignment: int = GGUF_DEFAULT_ALIGNMENT) -> int:
+    """ Round `offset` up to the next multiple of `alignment`."""
     rem = offset % alignment
     return offset if rem == 0 else offset + (alignment - rem)
 
 
 def _pack_str(s: str) -> bytes:
+    """ Serialize `s` as a uint64 length-prefixed UTF-8 GGUF string."""
     encoded = s.encode("utf-8")
     return struct.pack("<Q", len(encoded)) + encoded
 
@@ -54,7 +56,7 @@ def convert_safetensors_to_gguf(
     arch: str = "llama",
     custom_tokens: Optional[List[str]] = None,
 ) -> str:
-    """Convert Hugging Face safetensors directory + config.json to a runnable GGUF file."""
+    """ Convert Hugging Face safetensors directory + config.json to a runnable GGUF file."""
     model_dir = os.path.abspath(model_dir)
     config_path = os.path.join(model_dir, "config.json")
     if not os.path.isfile(config_path):

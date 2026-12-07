@@ -48,6 +48,7 @@ def _to_rows(input_ids: IdsLike) -> "tuple[List[List[int]], bool]":
 
 
 def _wrap_like(rows: List[List[int]], like: Any) -> Any:
+    """ Pad and convert token rows into a torch Tensor matching `like` when applicable."""
     if _torch is not None and isinstance(like, _torch.Tensor):
         width = max(len(r) for r in rows)
         pad = [r + [r[-1]] * (width - len(r)) for r in rows]
@@ -65,6 +66,7 @@ class CausalLMOutput:
     logits: Any
 
     def __getitem__(self, key: Union[int, str]) -> Any:
+        """ Allow tuple/dict-style access to `logits` via index 0 or key `'logits'`."""
         if key in (0, "logits"):
             return self.logits
         raise KeyError(key)
@@ -74,24 +76,30 @@ class LlamojoTokenizer:
     """ Minimal ``PreTrainedTokenizer``-like wrapper around ``Llama``."""
 
     def __init__(self, llm: Any):
+        """ Initialize tokenizer wrapper over a `Llama` instance."""
         self._llm = llm
 
     @property
     def eos_token_id(self) -> int:
+        """ Return the end-of-sequence token ID."""
         return int(self._llm.token_eos())
 
     @property
     def bos_token_id(self) -> int:
+        """ Return the beginning-of-sequence token ID."""
         return int(self._llm.token_bos())
 
     @property
     def vocab_size(self) -> int:
+        """ Return the model vocabulary size."""
         return int(self._llm.n_vocab)
 
     def encode(self, text: str, add_special_tokens: bool = True) -> List[int]:
+        """ Encode `text` into a list of integer token IDs."""
         return list(self._llm.tokenize(text.encode("utf-8"), add_bos=add_special_tokens))
 
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+        """ Decode a sequence of token IDs back into a UTF-8 string."""
         if hasattr(ids, "tolist"):
             ids = ids.tolist()
         return self._llm.detokenize(list(ids), special=not skip_special_tokens).decode(
@@ -99,11 +107,13 @@ class LlamojoTokenizer:
         )
 
     def batch_decode(self, rows: Sequence[Sequence[int]], **kw: Any) -> List[str]:
+        """ Decode a batch of token ID sequences into strings."""
         if hasattr(rows, "tolist"):
             rows = rows.tolist()
         return [self.decode(r, **kw) for r in rows]
 
     def __call__(self, text: Union[str, List[str]], **kw: Any) -> Dict[str, Any]:
+        """ Tokenize a string or list of strings into `input_ids` and `attention_mask`."""
         texts = [text] if isinstance(text, str) else list(text)
         ids = [self.encode(t, kw.get("add_special_tokens", True)) for t in texts]
         return {"input_ids": ids, "attention_mask": [[1] * len(r) for r in ids]}
@@ -113,6 +123,7 @@ class LlamojoForCausalLM:
     """ ``AutoModelForCausalLM``-style wrapper over a llamojo ``Llama`` instance."""
 
     def __init__(self, llm: Any):
+        """ Initialize the Hugging Face causal LM facade wrapping `llm`."""
         self.llm = llm
         self.tokenizer = LlamojoTokenizer(llm)
         self.training = False
@@ -134,28 +145,34 @@ class LlamojoForCausalLM:
 
     # -- torch.nn.Module-like no-ops --------------------------------------
     def eval(self) -> "LlamojoForCausalLM":
+        """ Set evaluation mode (no-op for inference-only engine)."""
         return self
 
     def to(self, *args: Any, **kwargs: Any) -> "LlamojoForCausalLM":
+        """ Return self (CPU-only no-op matching `torch.nn.Module.to`)."""
         return self  # CPU only
 
     def close(self) -> None:
+        """ Release underlying native `Llama` resources."""
         self.llm.close()
 
     @property
     def config(self) -> Dict[str, Any]:
+        """ Return minimal model configuration dictionary."""
         return {"vocab_size": self.tokenizer.vocab_size,
                 "eos_token_id": self.tokenizer.eos_token_id,
                 "bos_token_id": self.tokenizer.bos_token_id}
 
     # -- forward ----------------------------------------------------------
     def _last_logits(self, ids: List[int]) -> Any:
+        """ Evaluate `ids` and return logits for the final token."""
         self.llm.reset()
         self.llm.eval(ids)
         scores = self.llm.scores
         return scores.copy() if hasattr(scores, "copy") else list(scores)
 
     def _all_logits(self, ids: List[int]) -> Any:
+        """ Evaluate `ids` and return logits across all sequence positions."""
         self.llm.reset()
         self.llm.eval(ids, all_logits=True)
         if hasattr(self.llm, "logits_all"):
@@ -237,24 +254,29 @@ class LlamojoForSpeechSeq2Seq:
     """ ``AutoModelForSpeechSeq2Seq`` / ASR pipeline-style wrapper over :class:`llamojo.Whisper`."""
 
     def __init__(self, whisper_engine: Any):
+        """ Initialize the speech-to-sequence facade wrapping `whisper_engine`."""
         self.whisper = whisper_engine
         self.training = False
 
     @classmethod
     def from_pretrained(
-        cls, model_path: str, n_threads: int = 0, **kwargs: Any
-    ) -> "LlamojoForSpeechSeq2Seq":
+            cls, model_path: str, n_threads: int = 0, **kwargs: Any
+        ) -> "LlamojoForSpeechSeq2Seq":
+        """ Load a Whisper model checkpoint from `model_path`."""
         from .whisper import Whisper
 
         return cls(Whisper(model_path=model_path, n_threads=n_threads))
 
     def eval(self) -> "LlamojoForSpeechSeq2Seq":
+        """ Set evaluation mode (no-op)."""
         return self
 
     def to(self, *args: Any, **kwargs: Any) -> "LlamojoForSpeechSeq2Seq":
+        """ Return self (CPU-only no-op)."""
         return self
 
     def close(self) -> None:
+        """ Release underlying Whisper resources."""
         self.whisper.close()
 
     def transcribe( self,

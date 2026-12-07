@@ -17,7 +17,7 @@ comptime FloatPtr = Pointer[Float32, MutUntrackedOrigin]
 
 
 struct PatchProjWeights(ImplicitlyCopyable, Copyable, Movable):
-    """Pointers to the patch projection MLP (hidden, output, and residual layers)."""
+    """ Pointers to the patch projection MLP (hidden, output, and residual layers)."""
     var hidden_w: BytePtr
     var hidden_b: FloatPtr
     var output_w: BytePtr
@@ -29,6 +29,7 @@ struct PatchProjWeights(ImplicitlyCopyable, Copyable, Movable):
     var dtype_residual: UInt32
 
     def __init__(out self):
+        """ Initialize null patch projection weight pointers with F32 default dtypes."""
         var z: Int = 0
         self.hidden_w = BytePtr(unsafe_from_address=z)
         self.hidden_b = FloatPtr(unsafe_from_address=z)
@@ -42,7 +43,7 @@ struct PatchProjWeights(ImplicitlyCopyable, Copyable, Movable):
 
 
 struct AttentionWeights(ImplicitlyCopyable, Copyable, Movable):
-    """Pointers to Attention weights (RMSNorm, fused QKV, SDPA sigmoid Gate, and Output)."""
+    """ Pointers to Attention weights (RMSNorm, fused QKV, SDPA sigmoid Gate, and Output)."""
     var norm_w: FloatPtr
     var qkv_w: BytePtr
     var gate_w: BytePtr
@@ -52,6 +53,7 @@ struct AttentionWeights(ImplicitlyCopyable, Copyable, Movable):
     var dtype_o: UInt32
 
     def __init__(out self):
+        """ Initialize null attention weight pointers with F32 default dtypes."""
         var z: Int = 0
         self.norm_w = FloatPtr(unsafe_from_address=z)
         self.qkv_w = BytePtr(unsafe_from_address=z)
@@ -75,6 +77,7 @@ struct TimestralLayerWeights(ImplicitlyCopyable, Copyable, Movable):
     var dtype_down: UInt32
 
     def __init__(out self):
+        """ Initialize null layer weight pointers for time, variate, and FFN blocks."""
         var z: Int = 0
         self.time_attn = AttentionWeights()
         self.variate_attn = AttentionWeights()
@@ -96,6 +99,7 @@ struct QuantileHeadWeights(ImplicitlyCopyable, Copyable, Movable):
     var dtype_residual: UInt32
 
     def __init__(out self):
+        """ Initialize null quantile head weight pointers with F32 default dtypes."""
         var z: Int = 0
         self.hidden_w = BytePtr(unsafe_from_address=z)
         self.output_w = BytePtr(unsafe_from_address=z)
@@ -116,6 +120,7 @@ struct TimestralModelWeights(Movable):
     var n_tensors: Int
 
     def __init__(out self):
+        """ Initialize an empty Timestral model weight table."""
         var z: Int = 0
         self.patch_proj = PatchProjWeights()
         self.forecast_query = FloatPtr(unsafe_from_address=z)
@@ -134,6 +139,7 @@ def _get_tensor_or_fail(ctx: GGUFContext, name: String) raises -> GGUFTensorInfo
 
 
 def _as_float_ptr(t: GGUFTensorInfo) -> FloatPtr:
+    """ Cast a `GGUFTensorInfo` data pointer to `FloatPtr`."""
     return t.data_ptr.unsafe_bitcast[Float32]()
 
 

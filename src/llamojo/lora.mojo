@@ -1,4 +1,5 @@
-""" Dynamic LoRA Adapter Ingestion and Online Merging for llamojo.\n
+""" Dynamic LoRA Adapter Ingestion and Online Merging for llamojo.
+
 Implements Phase 8 of pure-CPU extension plan:
 - llama_lora_adapter struct and metadata parsing (GGUF adapter files)
 - Extracts low-rank adapter pairs (lora_a, lora_b) and hyperparameters (alpha, rank)
@@ -51,18 +52,18 @@ struct LoraTensorPair(ImplicitlyCopyable, Copyable, Movable):
     var b_rows: Int         # out_features
     var b_cols: Int         # rank r
 
-    def __init__(
-        out self,
-        name: String,
-        a_ptr: BytePtr,
-        a_type: UInt32,
-        a_rows: Int,
-        a_cols: Int,
-        b_ptr: BytePtr,
-        b_type: UInt32,
-        b_rows: Int,
-        b_cols: Int,
-    ):
+    def __init__( out self,
+            name: String,
+            a_ptr: BytePtr,
+            a_type: UInt32,
+            a_rows: Int,
+            a_cols: Int,
+            b_ptr: BytePtr,
+            b_type: UInt32,
+            b_rows: Int,
+            b_cols: Int,
+        ):
+        """ Store base tensor name, A/B low-rank pointers, types, and shapes."""
         self.name = name
         self.a_ptr = a_ptr
         self.a_type = a_type
@@ -86,6 +87,7 @@ struct llama_lora_adapter(Movable):
     var pairs: List[LoraTensorPair]
 
     def __init__(out self, path: String) raises:
+        """ Load a LoRA GGUF file and pair `.lora_a` and `.lora_b` tensors."""
         self.path = path
         self.gguf = gguf_load_from_file(path, use_mmap=True, check_tensors=False)
         self.alpha = Float32(1.0)
@@ -159,6 +161,7 @@ struct llama_lora_adapter(Movable):
                 self.pairs.append(pair)
 
     def free(mut self):
+        """ Release the underlying GGUF memory mapping and metadata."""
         self.gguf.free()
 
 comptime llama_lora_adapter_p = Pointer[llama_lora_adapter, MutUntrackedOrigin]
@@ -196,7 +199,7 @@ def llama_lora_adapter_free(adapter: llama_lora_adapter_p):
 
 @always_inline
 def _get_elem_f32(ptr: BytePtr, dtype: UInt32, idx: Int) -> Float32:
-    """Read element at index `idx` as Float32 from F32 or F16 buffer."""
+    """ Read element at index `idx` as Float32 from F32 or F16 buffer."""
     if dtype == GGMLType.F32:
         return ptr.unsafe_bitcast[Float32]()[unsafe_offset=idx]
     elif dtype == GGMLType.F16:
@@ -210,7 +213,8 @@ def compute_lora_delta(
         out_delta: FloatPtr,
         multiplier: Float32,
     ):
-    """ Compute Delta W = multiplier * (B @ A).\n    
+    """ Compute Delta W = multiplier * (B @ A).
+    
     A has shape [r, in_features] (a_rows = r, a_cols = in_features).
     B has shape [out_features, r] (b_rows = out_features, b_cols = r).
     Delta W has shape [out_features, in_features] (flattened row-major).

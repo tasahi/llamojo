@@ -32,6 +32,7 @@ comptime LAYA_OPTION_MAX_TOKENS: Int = 48
 
 
 def laya_qtype_id(name: String) raises -> Int:
+    """ Convert a Laya question type string (`choice`, `score`, `noul`) to its integer ID."""
     if name == "choice":
         return LAYA_QTYPE_CHOICE
     if name == "score":
@@ -42,6 +43,7 @@ def laya_qtype_id(name: String) raises -> Int:
 
 
 def laya_qtype_name(qtype: Int) raises -> String:
+    """ Convert a Laya question type integer ID back to its string name."""
     if qtype == LAYA_QTYPE_CHOICE:
         return "choice"
     if qtype == LAYA_QTYPE_SCORE:
@@ -85,6 +87,7 @@ def laya_render_noul(
 
 
 struct LayaSequence(Movable):
+    """ Tokenized Laya encoder prompt with `[MASK]` marker positions and truncation stats."""
     var ids: List[llama_token]
     var markers: List[Int]
     var qtype: Int
@@ -93,6 +96,7 @@ struct LayaSequence(Movable):
     var options_distinct: Int    # options that still have a token span of their own
 
     def __init__(out self):
+        """ Initialize an empty Laya sequence container."""
         self.ids = List[llama_token]()
         self.markers = List[Int]()
         self.qtype = 0
@@ -113,6 +117,7 @@ struct LayaTokenizer(Movable):
     var mask_piece: String
 
     def __init__(out self, gguf_path: String) raises:
+        """ Load a Laya vocabulary GGUF and extract special token IDs and prompt limits."""
         var ctx = gguf_load_from_file(gguf_path, vocab_only=True)
         var vocab = unsafe_alloc[llama_vocab](1)
         vocab.unsafe_write(llama_vocab(ctx))
@@ -152,6 +157,7 @@ struct LayaTokenizer(Movable):
         return tokenize_text(self.vocab, text, add_special=False, parse_special=True)
 
     def free(mut self):
+        """ Release the owned `llama_vocab` allocation."""
         if Int(self.vocab) != 0:
             self.vocab.unsafe_deinit_pointee()
             self.vocab.unsafe_free()

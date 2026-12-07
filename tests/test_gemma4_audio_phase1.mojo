@@ -177,8 +177,16 @@ def test_multithreaded_mel_parity() raises:
     print("  ✓ 1-thread and 4-thread Log-Mel outputs match within 1e-5 and satisfy log floor")
 
 
+def _resolve_jfk_wav() -> String:
+    if exists("data/jfk.wav"):
+        return "data/jfk.wav"
+    if exists("models/jfk.wav"):
+        return "models/jfk.wav"
+    return "/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav"
+
+
 def test_real_wav_integration() raises:
-    var wav_path = String("/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav")
+    var wav_path = _resolve_jfk_wav()
     if not exists(wav_path):
         print("  (Skipping real WAV integration test; jfk.wav not found)")
         return

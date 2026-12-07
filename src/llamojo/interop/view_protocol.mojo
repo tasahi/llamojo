@@ -25,16 +25,16 @@ struct TensorMemoryView(Copyable, Movable):
     var total_elements: Int64
     var is_contiguous_layout: Bool
 
-    def __init__(
-        out self,
-        data: BytePtr,
-        dtype: UInt32,
-        ndim: Int,
-        shape: StaticTuple[Int64, LLAMOJO_MAX_DIMS],
-        strides: StaticTuple[Int64, LLAMOJO_MAX_DIMS],
-        total_elements: Int64,
-        is_contiguous_layout: Bool,
-    ):
+    def __init__( out self,
+            data: BytePtr,
+            dtype: UInt32,
+            ndim: Int,
+            shape: StaticTuple[Int64, LLAMOJO_MAX_DIMS],
+            strides: StaticTuple[Int64, LLAMOJO_MAX_DIMS],
+            total_elements: Int64,
+            is_contiguous_layout: Bool,
+        ):
+        """ Initialize a non-owning tensor view with pointer, dtype, shape, and byte strides."""
         self.data = data
         self.dtype = dtype
         self.ndim = ndim

@@ -60,6 +60,7 @@ struct llama_vocab(Movable):
     var vocab_size: Int
 
     def __init__(out self):
+        """ Initialize an empty vocabulary with default special token IDs."""
         self.model_type = "llama"
         self.vocab_type = VOCAB_TYPE_BPE
         self.tokens = List[String]()
@@ -81,6 +82,7 @@ struct llama_vocab(Movable):
         self.vocab_size = 0
 
     def __init__(out self, gguf: GGUFContext):
+        """ Populate vocabulary tokens, scores, merges, and special IDs from `gguf`."""
         self.model_type = gguf.get_string("tokenizer.ggml.model", "llama")
         if self.model_type == "llama":
             self.vocab_type = VOCAB_TYPE_SPM
@@ -576,40 +578,47 @@ def llama_detokenize(
 
 @always_inline
 def llama_vocab_bos(vocab: llama_vocab_p) -> llama_token:
+    """ Return the beginning-of-sequence token ID for `vocab`."""
     if Int(vocab) == 0:
         return 1
     return vocab[].bos_id
 
 @always_inline
 def llama_vocab_eos(vocab: llama_vocab_p) -> llama_token:
+    """ Return the end-of-sequence token ID for `vocab`."""
     if Int(vocab) == 0:
         return 2
     return vocab[].eos_id
 
 @always_inline
 def llama_vocab_eot(vocab: llama_vocab_p) -> llama_token:
+    """ Return the end-of-turn token ID for `vocab`."""
     if Int(vocab) == 0:
         return -1
     return vocab[].eot_id
 
 @always_inline
 def llama_vocab_is_eog(vocab: llama_vocab_p, token: llama_token) -> Bool:
+    """ Return True if `token` is an end-of-generation (EOS or EOT) token."""
     if Int(vocab) == 0:
         return False
     return token == vocab[].eos_id or token == vocab[].eot_id
 
 @always_inline
 def llama_vocab_n_tokens(vocab: llama_vocab_p) -> Int32:
+    """ Return total number of tokens in `vocab`."""
     if Int(vocab) == 0:
         return 0
     return Int32(vocab[].vocab_size)
 
 def llama_vocab_type(vocab: llama_vocab_p) -> Int32:
+    """ Return the `VOCAB_TYPE_*` identifier for `vocab`."""
     if Int(vocab) == 0:
         return VOCAB_TYPE_NONE
     return vocab[].vocab_type
 
 def llama_vocab_get_score(vocab: llama_vocab_p, token: llama_token) -> Float32:
+    """ Return SentencePiece score for `token`, or 0.0 if out of range."""
     if Int(vocab) == 0 or token < 0 or Int(token) >= len(vocab[].scores):
         return Float32(0.0)
     return vocab[].scores[Int(token)]

@@ -1,4 +1,5 @@
-""" Whisper Encoder, Static Cross-KV Precomputation, and Autoregressive Decoder Execution (`src/llamojo/whisper/model.mojo`).\n
+""" Whisper Encoder, Static Cross-KV Precomputation, and Autoregressive Decoder Execution (`src/llamojo/whisper/model.mojo`).
+
 Implements Phase 4 of the Whisper ASR Engine in `llamojo`:
 1. `WhisperState`: Pre-allocated workspace buffers (`embd_enc`, `kv_self`, `kv_cross`, `logits`)
    and scratch arenas for zero-allocation inference.
@@ -82,6 +83,7 @@ struct WhisperState(Movable):
     var lang_id: Int
 
     def __init__(out self, ref model: WhisperModel, exp_n_audio_ctx: Int = 0):
+        """ Allocate encoder, decoder, KV cache, and logit buffers for `model`."""
         var hp = model.hparams
         var a_ctx = exp_n_audio_ctx if (exp_n_audio_ctx > 0 and exp_n_audio_ctx <= hp.n_audio_ctx) else hp.n_audio_ctx
         var a_state = hp.n_audio_state
@@ -125,6 +127,7 @@ struct WhisperState(Movable):
         self.kv_self.clear()
 
     def free(mut self):
+        """ Free all encoder/decoder scratchpads, KV caches, and logits buffer."""
         self.mel.free()
         self.kv_self.deinit_storage()
         self.kv_cross.deinit_storage()

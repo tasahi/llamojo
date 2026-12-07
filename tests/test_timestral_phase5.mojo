@@ -67,7 +67,8 @@ def test_numerical_parity_28m() raises:
 
 
 def test_predictive_maintenance_telemetry() raises:
-    """ Industrial plant telemetry use-case:
+    """ Industrial plant telemetry use-case.
+
     - 3 Sensors (Vibration, Temperature, Pressure)
     - 1 Past Covariate (Ambient Room Humidity)
     - 2 Known-Future Covariates (Target RPM schedule + Planned Maintenance status)

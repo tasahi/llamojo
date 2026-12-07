@@ -1,4 +1,4 @@
-"""Unit tests for Phase 1 GGUF v3 parser, quantization types, and mmap tensor binding."""
+""" Unit tests for Phase 1 GGUF v3 parser, quantization types, and mmap tensor binding."""
 
 from std.testing import assert_true, assert_equal, assert_almost_equal
 from llamojo import (

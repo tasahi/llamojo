@@ -56,23 +56,23 @@ def _append_string(mut buf: List[UInt8], s: String):
         buf.append(ptr[unsafe_offset=i])
 
 def write_complete_ministral3_model_gguf(
-    path: String,
-    arch: String = "mistral3",
-    name: String = "ministral-3-3b-phase3",
-    hidden_dim: Int = 32,
-    intermediate_dim: Int = 64,
-    n_heads: Int = 4,
-    n_kv_heads: Int = 2,
-    n_layers: Int = 2,
-    vocab_size: Int = 16,
-    sliding_window: Int = 4,
-    rope_scaling_type: String = "yarn",
-    rope_orig_ctx_len: Int = 512,
-    factor: Float32 = 4.0,
-    beta_fast: Float32 = 32.0,
-    beta_slow: Float32 = 1.0,
-) raises:
-    """Write a synthetic GGUF v3 file containing full transformer weights and metadata."""
+        path: String,
+        arch: String = "mistral3",
+        name: String = "ministral-3-3b-phase3",
+        hidden_dim: Int = 32,
+        intermediate_dim: Int = 64,
+        n_heads: Int = 4,
+        n_kv_heads: Int = 2,
+        n_layers: Int = 2,
+        vocab_size: Int = 16,
+        sliding_window: Int = 4,
+        rope_scaling_type: String = "yarn",
+        rope_orig_ctx_len: Int = 512,
+        factor: Float32 = 4.0,
+        beta_fast: Float32 = 32.0,
+        beta_slow: Float32 = 1.0,
+    ) raises:
+    """ Write a synthetic GGUF v3 file containing full transformer weights and metadata."""
     var buf = List[UInt8]()
 
     var n_kv: UInt64 = 18

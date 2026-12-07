@@ -1,4 +1,4 @@
-"""Unit tests for Part 2: Safetensors reader/writer, weight mapping, and direct loading."""
+""" Unit tests for Part 2: Safetensors reader/writer, weight mapping, and direct loading."""
 
 import json
 import os
@@ -23,6 +23,7 @@ from llamojo import (
 
 
 class TestSafetensorsAndWeightMaps(unittest.TestCase):
+    """ Test suite for Safetensors I/O, Hugging Face weight mapping, and direct loading."""
     def setUp(self):
         self.test_dir = tempfile.mkdtemp()
 

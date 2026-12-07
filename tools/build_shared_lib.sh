@@ -6,7 +6,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$REPO_ROOT"
 
-MOJO_BIN="${MOJO_BIN:-bin/mojo}"
+if [ -z "${MOJO_BIN:-}" ]; then
+  if [ -x "bin/mojo" ]; then
+    MOJO_BIN="bin/mojo"
+  else
+    MOJO_BIN="mojo"
+  fi
+fi
 OUTPUT_LIB="${1:-build/libllamojo.so}"
 
 mkdir -p "$(dirname "$OUTPUT_LIB")"

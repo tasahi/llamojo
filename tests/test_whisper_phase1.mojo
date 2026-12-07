@@ -1,4 +1,5 @@
-""" Unit tests for Whisper Phase 1 Core Kernels.\n
+""" Unit tests for Whisper Phase 1 Core Kernels.
+
 Tests:
 1. `layer_norm` and `fused_layer_norm_residual` (with weight, bias, and nullable variants)
 2. `matmul_quant_fused_biased` (Q/V with bias, K without bias matching Whisper self/cross attention)

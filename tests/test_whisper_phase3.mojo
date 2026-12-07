@@ -1,4 +1,5 @@
-""" Unit tests for Whisper Phase 3 Dual Model Loader (`src/llamojo/whisper/loader.mojo`).\n
+""" Unit tests for Whisper Phase 3 Dual Model Loader (`src/llamojo/whisper/loader.mojo`).
+
 Tests:
 1. Real-model loading of `/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin` (`0x67676d6c`):
    - Hyperparameter verification (`n_vocab=51864`, `n_audio_ctx=1500`, `n_audio_state=512`,
@@ -11,6 +12,7 @@ Tests:
 2. `WhisperVocab` multilingual offset calculation (`n_vocab >= 51865`).
 """
 
+from std.os.path import exists
 from std.testing import assert_true, assert_equal, assert_almost_equal
 
 from llamojo import (
@@ -46,9 +48,15 @@ def test_whisper_vocab_multilingual() raises:
     print("  ✓ WhisperVocab English & Multilingual special token offsets verified")
 
 
+def _resolve_whisper_bin() -> String:
+    if exists("models/ggml-base.en.bin"):
+        return "models/ggml-base.en.bin"
+    return "/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin"
+
+
 def test_load_real_whisper_base_en_bin() raises:
-    print("Testing whisper_load_model_from_file on /mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin...")
-    var bin_path = "/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin"
+    var bin_path = _resolve_whisper_bin()
+    print("Testing whisper_load_model_from_file on " + bin_path + "...")
     var model = whisper_load_model_from_file(bin_path)
 
     # 1. Verify Hyperparameters

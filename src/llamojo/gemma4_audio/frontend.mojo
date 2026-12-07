@@ -48,6 +48,7 @@ struct Gemma4AudioMel(Movable):
     var capacity: Int
 
     def __init__(out self):
+        """ Initialize an empty Gemma 4 Log-Mel chunk buffer."""
         self.n_mel = 0
         self.n_len = 0
         self.n_len_org = 0
@@ -55,6 +56,7 @@ struct Gemma4AudioMel(Movable):
         self.capacity = 0
 
     def resize(mut self, n_mel: Int, n_len: Int):
+        """ Ensure the spectrogram buffer can hold at least `n_mel * n_len` floats."""
         self.n_mel = n_mel
         self.n_len = n_len
         var needed = n_mel * n_len
@@ -65,6 +67,7 @@ struct Gemma4AudioMel(Movable):
             self.capacity = needed
 
     def free(mut self):
+        """ Free the spectrogram buffer and reset dimensions."""
         if Int(self.data) != 0:
             self.data.unsafe_free()
             self.data = null_ptr[Float32]()
@@ -78,11 +81,13 @@ struct Gemma4AudioMel(Movable):
 
 @always_inline
 def _htk_hz_to_mel(f_hz: Float64) -> Float64:
+    """ Convert frequency in Hz to HTK Mel scale."""
     return 2595.0 * log10(1.0 + f_hz / 700.0)
 
 
 @always_inline
 def _htk_mel_to_hz(mel: Float64) -> Float64:
+    """ Convert HTK Mel value back to frequency in Hz."""
     # 10^(mel / 2595) = exp(ln(10) * (mel / 2595))
     comptime LN_10: Float64 = 2.30258509299404568402
     return 700.0 * (exp(LN_10 * (mel / 2595.0)) - 1.0)
@@ -102,6 +107,7 @@ struct Gemma4AudioFrontendCache(Movable):
     var sample_rate: Int
 
     def __init__(out self):
+        """ Precompute 512-point trig tables, Hann window, and 128-bin HTK Mel filterbank."""
         self.n_mel = GEMMA4_AUDIO_N_MEL
         self.n_fft = GEMMA4_AUDIO_N_FFT
         self.n_fft_bins = GEMMA4_AUDIO_N_FFT_BINS
@@ -163,6 +169,7 @@ struct Gemma4AudioFrontendCache(Movable):
         hz_pts.unsafe_free()
 
     def free(mut self):
+        """ Free precomputed window, trig tables, and Mel filterbank buffers."""
         if Int(self.sin_vals) != 0:
             self.sin_vals.unsafe_free()
             self.cos_vals.unsafe_free()

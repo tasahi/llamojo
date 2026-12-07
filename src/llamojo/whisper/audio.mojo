@@ -53,18 +53,21 @@ struct WhisperFilters(Movable):
     var owns_data: Bool
 
     def __init__(out self):
+        """ Initialize default 80-mel x 201-bin unowned filterbank descriptor."""
         self.n_mel = 80
         self.n_fft = 201
         self.data = null_ptr[Float32]()
         self.owns_data = False
 
     def __init__(out self, n_mel: Int, n_fft: Int, data: FloatPtr, owns_data: Bool = False):
+        """ Initialize filterbank descriptor wrapping `data` with optional ownership."""
         self.n_mel = n_mel
         self.n_fft = n_fft
         self.data = data
         self.owns_data = owns_data
 
     def free(mut self):
+        """ Free filterbank weights if owned by this instance."""
         if self.owns_data and Int(self.data) != 0:
             self.data.unsafe_free()
             self.data = null_ptr[Float32]()
@@ -80,6 +83,7 @@ struct WhisperMel(Movable):
     var capacity: Int
 
     def __init__(out self):
+        """ Initialize an empty Log-Mel spectrogram buffer."""
         self.n_len = 0
         self.n_len_org = 0
         self.n_mel = 0
@@ -87,6 +91,7 @@ struct WhisperMel(Movable):
         self.capacity = 0
 
     def resize(mut self, n_mel: Int, n_len: Int):
+        """ Ensure spectrogram buffer holds at least `n_mel * n_len` floats."""
         self.n_mel = n_mel
         self.n_len = n_len
         var needed = n_mel * n_len
@@ -97,6 +102,7 @@ struct WhisperMel(Movable):
             self.capacity = needed
 
     def free(mut self):
+        """ Free the spectrogram data buffer and reset dimensions."""
         if Int(self.data) != 0:
             self.data.unsafe_free()
             self.data = null_ptr[Float32]()
@@ -114,6 +120,7 @@ struct WhisperTrigCache(Movable):
     var hann_window: FloatPtr
 
     def __init__(out self):
+        """ Precompute periodic Hann window and 400-point sin/cos lookup tables."""
         self.sin_vals = unsafe_alloc[Float32](WHISPER_N_FFT)
         self.cos_vals = unsafe_alloc[Float32](WHISPER_N_FFT)
         self.hann_window = unsafe_alloc[Float32](WHISPER_N_FFT)
@@ -128,6 +135,7 @@ struct WhisperTrigCache(Movable):
             )
 
     def free(mut self):
+        """ Free precomputed trigonometric and Hann window buffers."""
         if Int(self.sin_vals) != 0:
             self.sin_vals.unsafe_free()
             self.cos_vals.unsafe_free()

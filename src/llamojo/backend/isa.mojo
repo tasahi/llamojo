@@ -13,22 +13,22 @@ from std.collections import List
 
 @always_inline
 def has_avx512f() -> Bool:
-    """Check if target supports AVX-512F (foundation)."""
+    """ Check if target supports AVX-512F (foundation)."""
     return CompilationTarget.has_avx512f()
 
 @always_inline
 def has_avx512vnni() -> Bool:
-    """Check if target supports AVX-512-VNNI (int8 dot product)."""
+    """ Check if target supports AVX-512-VNNI (int8 dot product)."""
     return CompilationTarget.has_vnni()
 
 @always_inline
 def has_avx2() -> Bool:
-    """Check if target supports AVX2."""
+    """ Check if target supports AVX2."""
     return CompilationTarget.has_avx2()
 
 @always_inline
 def has_fma() -> Bool:
-    """Check if target supports FMA."""
+    """ Check if target supports FMA."""
     return CompilationTarget.has_fma()
 
 # ─── SIMD Width Selection ────────────────────────────────────────────────────
@@ -38,7 +38,7 @@ comptime SIMD_WIDTH_AVX512: Int = 16   # 512 bits / 32 = 16 floats
 comptime SIMD_WIDTH_NEON: Int = 4      # 128 bits / 32 = 4 floats (ARM)
 
 def get_simd_width() -> Int:
-    """Select hardware SIMD width in Float32 lanes."""
+    """ Select hardware SIMD width in Float32 lanes."""
     comptime if CompilationTarget.has_avx512f():
         return SIMD_WIDTH_AVX512
     elif CompilationTarget.has_avx2():
@@ -55,7 +55,7 @@ comptime I32xW = SIMD[DType.int32, SIMD_WIDTH]
 # ─── ISA Info Strings ────────────────────────────────────────────────────────
 
 def isa_info() -> String:
-    """Return human-readable ISA feature string."""
+    """ Return human-readable ISA feature string."""
     var parts = List[String]()
     comptime if CompilationTarget.has_vnni():
         parts.append("AVX-512-VNNI")
@@ -75,7 +75,7 @@ def isa_info() -> String:
     return res
 
 def simd_info() -> String:
-    """Return SIMD configuration summary string."""
+    """ Return SIMD configuration summary string."""
     return (
         "SIMD width="
         + String(SIMD_WIDTH)
@@ -91,12 +91,12 @@ def simd_info() -> String:
 
 @always_inline
 def bswap16(x: UInt16) -> UInt16:
-    """Byte-swap a 16-bit value."""
+    """ Byte-swap a 16-bit value."""
     return ((x & 0xFF) << 8) | ((x >> 8) & 0xFF)
 
 @always_inline
 def f16_to_f32(h: UInt16) -> Float32:
-    """Convert IEEE 754 half-precision (UInt16 bits) to Float32."""
+    """ Convert IEEE 754 half-precision (UInt16 bits) to Float32."""
     comptime if CompilationTarget.has_avx2():
         return Float32(bitcast[DType.float16](h))
     else:
@@ -124,19 +124,19 @@ def f16_to_f32(h: UInt16) -> Float32:
 
 @always_inline
 def bf16_to_f32(b: UInt16) -> Float32:
-    """Convert BFloat16 (UInt16 bits) to Float32 by shifting to upper 16 bits."""
+    """ Convert BFloat16 (UInt16 bits) to Float32 by shifting to upper 16 bits."""
     return Float32(bitcast[DType.float32](UInt32(b) << 16))
 
 @always_inline
 def load_f16_scale(ptr: Pointer[UInt8, MutUntrackedOrigin], offset: Int) -> Float32:
-    """Load a little-endian f16 quantization scale from packed byte pointer."""
+    """ Load a little-endian f16 quantization scale from packed byte pointer."""
     var lo = UInt16(ptr[unsafe_offset=offset])
     var hi = UInt16(ptr[unsafe_offset=offset + 1])
     return f16_to_f32((hi << 8) | lo)
 
 @always_inline
 def saturating_cast_i8(x: Float32) -> Int8:
-    """Clamp Float32 to [-128, 127] and cast to Int8."""
+    """ Clamp Float32 to [-128, 127] and cast to Int8."""
     if x > 127.0:
         return Int8(127)
     elif x < -128.0:
@@ -146,7 +146,7 @@ def saturating_cast_i8(x: Float32) -> Int8:
 
 @always_inline
 def saturating_cast_u8(x: Float32) -> UInt8:
-    """Clamp Float32 to [0, 255] and cast to UInt8."""
+    """ Clamp Float32 to [0, 255] and cast to UInt8."""
     if x > 255.0:
         return UInt8(255)
     elif x < 0.0:

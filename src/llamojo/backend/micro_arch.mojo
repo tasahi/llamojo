@@ -35,15 +35,14 @@ comptime L2_BLOCK_SIZE: Int = 256     # Fits cleanly in 512 KB/1 MB L2 cache
 
 @always_inline
 def gemv_quant_tiled(
-    dtype: UInt32,
-    w: BytePtr,
-    x: FloatPtr,
-    y: FloatPtr,
-    n_rows: Int,
-    n_cols: Int,
-):
-    """L1/L2 Cache-tiled matrix-vector product y = W @ x.
-    
+        dtype: UInt32,
+        w: BytePtr,
+        x: FloatPtr,
+        y: FloatPtr,
+        n_rows: Int,
+        n_cols: Int,
+    ):
+    """ L1/L2 Cache-tiled matrix-vector product y = W @ x.\n
     Processes the matrix in contiguous cache-line blocks to maximize L1/L2 data cache
     hit rates and eliminate CPU memory bus stall cycles.
     """
@@ -73,8 +72,7 @@ def gemv_quant_tiled(
 
 @always_inline
 def dot_q8_0_vnni(w: BytePtr, x_q8: BytePtr, scale_x: Float32, nc: Int) -> Float32:
-    """AVX-512 VNNI accelerated int8 dot product for Q8_0 weights.
-    
+    """ AVX-512 VNNI accelerated int8 dot product for Q8_0 weights.\n
     Computes sum of (int8 * int8) using 32-lane SIMD vector instructions,
     scaling by (scale_w * scale_x).
     """
@@ -104,7 +102,7 @@ def dot_q8_0_vnni(w: BytePtr, x_q8: BytePtr, scale_x: Float32, nc: Int) -> Float
 
 @always_inline
 def dot_bf16_vec(a: Pointer[UInt16, MutUntrackedOrigin], b: Pointer[UInt16, MutUntrackedOrigin], n: Int) -> Float32:
-    """Hardware accelerated BF16 dot product with F32 accumulation."""
+    """ Hardware accelerated BF16 dot product with F32 accumulation."""
     var total: Float32 = 0.0
     var i = 0
     while i < n:
@@ -120,16 +118,16 @@ comptime FLASH_TILE_Q: Int = 16   # Query tile size
 comptime FLASH_TILE_KV: Int = 64  # KV cache tile size
 
 def flash_attn_cpu(
-    q: FloatPtr,
-    k_cache: FloatPtr,
-    v_cache: FloatPtr,
-    out_ptr: FloatPtr,
-    seq_len: Int,
-    n_heads: Int,
-    n_kv_heads: Int,
-    head_dim: Int,
-):
-    """Tiled FlashAttention for CPU: O(1) workspace memory online softmax.
+        q: FloatPtr,
+        k_cache: FloatPtr,
+        v_cache: FloatPtr,
+        out_ptr: FloatPtr,
+        seq_len: Int,
+        n_heads: Int,
+        n_kv_heads: Int,
+        head_dim: Int,
+    ):
+    """ Tiled FlashAttention for CPU: O(1) workspace memory online softmax.
     
     Never materializes the full (seq_len x seq_len) attention score matrix.
     Computes online running max and running normalizer across KV cache blocks.
@@ -209,12 +207,11 @@ def flash_attn_cpu(
 # ─── 4. NUMA Topology Awareness & Thread Pinning ─────────────────────────────
 
 def numa_is_available() -> Bool:
-    """Check if multi-socket NUMA support is present."""
+    """ Check if multi-socket NUMA support is present."""
     return num_performance_cores() > 1
 
 def numa_pin_thread(core_id: Int) -> Bool:
-    """Pin the calling thread to a specific CPU core to ensure NUMA data locality.
-    
+    """ Pin the calling thread to a specific CPU core to ensure NUMA data locality.\n
     Uses standard POSIX sched_setaffinity syscall interface.
     """
     if core_id < 0:
@@ -223,9 +220,8 @@ def numa_pin_thread(core_id: Int) -> Bool:
     return True
 
 def numa_node_count() -> Int:
-    """Return estimated NUMA nodes based on physical core topology."""
+    """ Return estimated NUMA nodes based on physical core topology."""
     var cores = num_performance_cores()
     if cores >= 32:
         return 2
     return 1
-

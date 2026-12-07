@@ -1,4 +1,4 @@
-"""Weight mapping tables and RoPE permutation handlers for Hugging Face to GGUF (Part 2).
+""" Weight mapping tables and RoPE permutation handlers for Hugging Face to GGUF (Part 2).
 
 Provides bidirectional conversion between standard HuggingFace / PyTorch checkpoint keys
 and llamojo internal GGUF tensor representations (LLaMA, Gemma, Mistral, ModernBERT).
@@ -9,7 +9,7 @@ import numpy as np
 
 
 def hf_to_gguf_name(hf_name: str, arch: str = "llama") -> Optional[str]:
-    """Map a Hugging Face parameter key to its internal GGUF equivalent."""
+    """ Map a Hugging Face parameter key to its internal GGUF equivalent."""
     # 1. Embeddings & Final Norm/Heads
     if hf_name in ("model.embed_tokens.weight", "embed_tokens.weight"):
         return "token_embd.weight"
@@ -64,7 +64,7 @@ def hf_to_gguf_name(hf_name: str, arch: str = "llama") -> Optional[str]:
 
 
 def gguf_to_hf_name(gguf_name: str, arch: str = "llama") -> Optional[str]:
-    """Map an internal GGUF tensor name to its standard Hugging Face key."""
+    """ Map an internal GGUF tensor name to its standard Hugging Face key."""
     if gguf_name == "token_embd.weight":
         return "model.embed_tokens.weight"
     if gguf_name == "output_norm.weight":
@@ -95,10 +95,9 @@ def gguf_to_hf_name(gguf_name: str, arch: str = "llama") -> Optional[str]:
 
 
 def permute_rope_hf_to_ggml(
-    weights: np.ndarray, n_heads: int, head_dim: int
-) -> np.ndarray:
-    """Permute rotary embedding weight rows from HuggingFace to GGML/llamojo layout.
-
+        weights: np.ndarray, n_heads: int, head_dim: int
+    ) -> np.ndarray:
+    """ Permute rotary embedding weight rows from HuggingFace to GGML/llamojo layout.\n
     HF stores complex RoPE pairs interleaved: [x0, x1, x2, x3...] where (x0, x1) is a pair.
     GGML stores real/imag blocks split: [x0, x2, ..., x1, x3...].
     """
@@ -115,9 +114,9 @@ def permute_rope_hf_to_ggml(
 
 
 def permute_rope_ggml_to_hf(
-    weights: np.ndarray, n_heads: int, head_dim: int
-) -> np.ndarray:
-    """Permute rotary embedding weight rows from GGML/llamojo to HuggingFace layout."""
+        weights: np.ndarray, n_heads: int, head_dim: int
+    ) -> np.ndarray:
+    """ Permute rotary embedding weight rows from GGML/llamojo to HuggingFace layout."""
     if len(weights.shape) != 2:
         return weights
 

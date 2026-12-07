@@ -101,6 +101,7 @@ struct LayerWeights(ImplicitlyCopyable, Copyable, Movable):
     var g4_kv_layer: Int         # KV-cache slot read by this layer (== l when it writes its own KV)
 
     def __init__(out self):
+        """ Initialize zero-initialized layer weight pointers and Gemma 4 defaults."""
         var z: Int = 0
         self.attn_norm = FloatPtr(unsafe_from_address=z)
         self.ffn_norm = FloatPtr(unsafe_from_address=z)
@@ -190,26 +191,26 @@ def dense_attn_scale(cfg: ModelConfig, pos: Int) -> Float32:
 # ─── Multi-Architecture Transformer Forward Worker ────────────────────────────
 
 def forward_layer_dense(
-    layer: Int,
-    pos: Int,
-    lw: LayerWeights,
-    cfg: ModelConfig,
-    x: FloatPtr,
-    xb: FloatPtr,
-    xb2: FloatPtr,
-    hb: FloatPtr,
-    hb2: FloatPtr,
-    q: FloatPtr,
-    k_buf: FloatPtr,
-    v_buf: FloatPtr,
-    att_buf: FloatPtr,
-    k_cache: FloatPtr,
-    v_cache: FloatPtr,
-    max_ctx: Int,
-    wid: Int,
-    sh: LlamaPoolSharedPtr,
-):
-    """Execute one transformer layer across worker threads using persistent spin barriers."""
+        layer: Int,
+        pos: Int,
+        lw: LayerWeights,
+        cfg: ModelConfig,
+        x: FloatPtr,
+        xb: FloatPtr,
+        xb2: FloatPtr,
+        hb: FloatPtr,
+        hb2: FloatPtr,
+        q: FloatPtr,
+        k_buf: FloatPtr,
+        v_buf: FloatPtr,
+        att_buf: FloatPtr,
+        k_cache: FloatPtr,
+        v_cache: FloatPtr,
+        max_ctx: Int,
+        wid: Int,
+        sh: LlamaPoolSharedPtr,
+    ):
+    """ Execute one transformer layer across worker threads using persistent spin barriers."""
     var workers = sh[].workers
     var dim = cfg.hidden_dim
     var hidden_dim = cfg.intermediate_dim

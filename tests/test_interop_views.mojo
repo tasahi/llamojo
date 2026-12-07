@@ -1,4 +1,4 @@
-""" Unit tests verifying Phase 1 TensorMemoryView protocol and NuMojo NDArray bridge in llamojo. """
+""" Unit tests verifying Phase 1 TensorMemoryView protocol and NuMojo NDArray bridge in llamojo."""
 
 from std.memory import Pointer
 from std.testing import assert_equal, assert_true

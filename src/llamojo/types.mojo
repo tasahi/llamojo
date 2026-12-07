@@ -9,7 +9,7 @@ from std.memory import Pointer
 
 @always_inline
 def null_ptr[T: AnyType]() -> Pointer[T, MutUntrackedOrigin]:
-    """Return a zero-initialized untracked pointer (for C ABI / uninitialized handles)."""
+    """ Return a zero-initialized untracked pointer (for C ABI / uninitialized handles)."""
     var z: Int = 0
     return Pointer[T, MutUntrackedOrigin](unsafe_from_address=z)
 
@@ -23,6 +23,7 @@ comptime GGUF_DEFAULT_ALIGNMENT: UInt64 = 32
 # ─── GGUF Metadata Value Types ───────────────────────────────────────────────
 
 struct GGUFValueType:
+    """ GGUF metadata value type enum constants matching upstream specification."""
     comptime UINT8: UInt32 = 0
     comptime INT8: UInt32 = 1
     comptime UINT16: UInt32 = 2
@@ -40,6 +41,7 @@ struct GGUFValueType:
 # ─── GGML Tensor Data Types (matching upstream ggml.h enum ggml_type) ────────
 
 struct GGMLType:
+    """ GGML tensor quantization and scalar data type enum matching `ggml.h`."""
     comptime F32: UInt32 = 0
     comptime F16: UInt32 = 1
     comptime Q4_0: UInt32 = 2
@@ -241,11 +243,13 @@ comptime llama_pos = Int32
 comptime llama_seq_id = Int32
 
 struct llama_split_mode:
+    """ Multi-GPU tensor splitting mode constants matching `llama.h`."""
     comptime LLAMA_SPLIT_MODE_NONE: Int32 = 0
     comptime LLAMA_SPLIT_MODE_LAYER: Int32 = 1
     comptime LLAMA_SPLIT_MODE_ROW: Int32 = 2
 
 struct llama_rope_scaling_type:
+    """ Rotary position embedding context scaling mode constants."""
     comptime LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED: Int32 = -1
     comptime LLAMA_ROPE_SCALING_TYPE_NONE: Int32 = 0
     comptime LLAMA_ROPE_SCALING_TYPE_LINEAR: Int32 = 1
@@ -256,6 +260,7 @@ struct llama_rope_scaling_type:
 
 @fieldwise_init
 struct llama_model_params(ImplicitlyCopyable, Copyable, Movable):
+    """ Model loading configuration parameters matching `llama_model_params`."""
     var n_gpu_layers: Int32
     var split_mode: Int32
     var main_gpu: Int32
@@ -266,6 +271,7 @@ struct llama_model_params(ImplicitlyCopyable, Copyable, Movable):
 
 @fieldwise_init
 struct llama_context_params(ImplicitlyCopyable, Copyable, Movable):
+    """ Inference context parameters matching `llama_context_params`."""
     var n_ctx: UInt32
     var n_batch: UInt32
     var n_ubatch: UInt32
@@ -283,6 +289,7 @@ struct llama_context_params(ImplicitlyCopyable, Copyable, Movable):
 
 @fieldwise_init
 struct llama_model_quantize_params(ImplicitlyCopyable, Copyable, Movable):
+    """ GGUF model quantization options matching `llama_model_quantize_params`."""
     var nthread: Int32
     var ftype: UInt32           # Target GGMLType
     var output_tensor_type: UInt32
@@ -295,6 +302,7 @@ struct llama_model_quantize_params(ImplicitlyCopyable, Copyable, Movable):
 
 @fieldwise_init
 struct llama_batch(ImplicitlyCopyable, Copyable, Movable):
+    """ Input token or embedding batch structure matching `llama_batch`."""
     var n_tokens: Int32
     var token: Pointer[llama_token, MutUntrackedOrigin]
     var embd: Pointer[Float32, MutUntrackedOrigin]
@@ -305,12 +313,14 @@ struct llama_batch(ImplicitlyCopyable, Copyable, Movable):
 
 @fieldwise_init
 struct llama_token_data(ImplicitlyCopyable, Copyable, Movable):
+    """ Candidate token ID, raw logit, and normalized probability."""
     var id: llama_token
     var logit: Float32
     var p: Float32
 
 @fieldwise_init
 struct llama_token_data_array(ImplicitlyCopyable, Copyable, Movable):
+    """ Contiguous array of `llama_token_data` candidates passed to samplers."""
     var data: Pointer[llama_token_data, MutUntrackedOrigin]
     var size: Int
     var selected: Int64
@@ -322,6 +332,7 @@ struct llama_token_data_array(ImplicitlyCopyable, Copyable, Movable):
         sorted: Bool = False,
         selected: Int64 = -1,
     ):
+        """ Initialize a candidate array wrapper from pointer, length, and sort state."""
         self.data = data
         self.size = size
         self.selected = selected
@@ -368,6 +379,7 @@ struct ModelConfig(ImplicitlyCopyable, Copyable, Movable):
     var is_tied_embeddings: Bool # Whether output.weight is tied to token_embd.weight
 
     def __init__(out self):
+        """ Initialize `ModelConfig` with default Llama-compatible hyperparameters."""
         self.arch = "llama"
         self.name = "unknown"
         self.hidden_dim = 0

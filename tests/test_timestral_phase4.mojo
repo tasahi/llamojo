@@ -29,7 +29,7 @@ def test_forecaster_basic_and_quantiles() raises:
 
     var synthetic_path = "/tmp/timestral_phase4_test.gguf"
     var py_cmd = _cstr_alloc(
-        "/home/tasahi/miniconda/envs/moj/bin/python tools/convert_timestral_to_gguf.py"
+        "python tools/convert_timestral_to_gguf.py"
         + " --synthetic --out " + synthetic_path
     )
     _ = external_call["system", Int32](py_cmd)

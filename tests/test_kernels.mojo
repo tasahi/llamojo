@@ -1,4 +1,4 @@
-"""Unit tests for Phase 2: Quantized Matmul Kernels and Fused Norm / SwiGLU / RoPE."""
+""" Unit tests for Phase 2: Quantized Matmul Kernels and Fused Norm / SwiGLU / RoPE."""
 
 from std.testing import assert_true, assert_equal, assert_almost_equal
 from std.memory.alloc import unsafe_alloc

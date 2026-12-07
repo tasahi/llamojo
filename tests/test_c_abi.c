@@ -28,14 +28,14 @@ bool llama_supports_gpu_offload(void);
 llama_sampler_p llama_sampler_init_greedy(void);
 void llama_sampler_free(llama_sampler_p smpl);
 
-llama_lora_adapter_p llama_lora_adapter_init(llama_model_p model, const char* path_lora);
+llama_lora_adapter_p llama_lora_adapter_init(const char* path_lora);
 int32_t llama_lora_adapter_set(llama_lora_adapter_p adapter, float scale);
 void llama_lora_adapter_free(llama_lora_adapter_p adapter);
 int32_t llama_adapter_lora_apply(llama_model_p model, const char* path_lora, float scale);
 
 llama_grammar_p llama_grammar_init(const char* grammar_str);
 void llama_grammar_free(llama_grammar_p grammar);
-llama_sampler_p llama_sampler_init_grammar(const char* grammar_str);
+llama_sampler_p llama_sampler_init_grammar(llama_vocab_p vocab, const char* grammar_str);
 
 bool llama_numa_is_available(void);
 int32_t llama_numa_node_count(void);
@@ -88,7 +88,7 @@ int main(void) {
     llama_sampler_free(smpl);
 
     // Test LoRA C-ABI functions
-    llama_lora_adapter_p lora_null = llama_lora_adapter_init(NULL, "/tmp/non_existent_adapter.gguf");
+    llama_lora_adapter_p lora_null = llama_lora_adapter_init("/tmp/non_existent_adapter.gguf");
     assert(lora_null == NULL);
     int32_t set_res = llama_lora_adapter_set(NULL, 1.0f);
     assert(set_res == -1);
@@ -99,7 +99,7 @@ int main(void) {
     llama_grammar_p g = llama_grammar_init("root ::= [0-9]+");
     assert(g != NULL);
     llama_grammar_free(g);
-    llama_sampler_p g_smpl = llama_sampler_init_grammar("json");
+    llama_sampler_p g_smpl = llama_sampler_init_grammar(NULL, "json");
     assert(g_smpl != NULL);
     llama_sampler_free(g_smpl);
     printf("  llama_grammar C-ABI lifecycle verified\n");

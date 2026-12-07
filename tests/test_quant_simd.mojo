@@ -1,4 +1,5 @@
-""" Differential test suite verifying SIMD vectorization of Q6_K and Q4_K dot products.\n
+""" Differential test suite verifying SIMD vectorization of Q6_K and Q4_K dot products.
+
 Ensures that vectorized SIMD implementations produce output within floating-point tolerance
 (epsilon < 1e-4) of scalar reference implementations across multiple randomly seeded blocks.
 """

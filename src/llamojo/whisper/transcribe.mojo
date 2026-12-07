@@ -48,6 +48,7 @@ struct WhisperSegment(Copyable, Movable):
             text: String = "",
             no_speech_prob: Float32 = 0.0,
         ):
+        """ Initialize a decoded Whisper speech segment."""
         self.t0 = t0
         self.t1 = t1
         self.text = text
@@ -55,6 +56,7 @@ struct WhisperSegment(Copyable, Movable):
         self.no_speech_prob = no_speech_prob
 
     def __copyinit__(out self, existing: Self):
+        """ Deep-copy a `WhisperSegment` including its token list."""
         self.t0 = existing.t0
         self.t1 = existing.t1
         self.text = existing.text
@@ -86,6 +88,7 @@ struct WhisperFullParams(Copyable, Movable):
     var initial_prompt: String
 
     def __init__(out self):
+        """ Initialize default transcription parameters matching `whisper.cpp`."""
         self.n_threads = 0
         self.offset_ms = 0
         self.duration_ms = 0
@@ -108,6 +111,7 @@ struct WhisperFullParams(Copyable, Movable):
         self.silence_thold = 0.001
 
     def __copyinit__(out self, existing: Self):
+        """ Copy `WhisperFullParams` configuration fields."""
         self.n_threads = existing.n_threads
         self.offset_ms = existing.offset_ms
         self.duration_ms = existing.duration_ms
@@ -338,6 +342,7 @@ struct WhisperContext(Movable):
     var last_cstr: List[UInt8]
 
     def __init__(out self, var model: WhisperModel):
+        """ Create runtime `WhisperState` and locate space token ID for `model`."""
         var st = WhisperState(model)
         # Find `" "` token ID in vocabulary (typically 220 in GPT-2 BPE)
         var sp_id = 220
@@ -353,6 +358,7 @@ struct WhisperContext(Movable):
         self.last_cstr.append(0)
 
     def free(mut self):
+        """ Release `WhisperState`, `WhisperModel`, and stored segments."""
         self.state.free()
         self.model.free()
         self.segments.clear()

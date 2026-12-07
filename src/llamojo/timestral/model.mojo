@@ -1,4 +1,5 @@
-""" Timestral Transformer Model Architecture, Dual-Axis Attention, and Quantile Head (`src/llamojo/timestral/model.mojo`).\n
+""" Timestral Transformer Model Architecture, Dual-Axis Attention, and Quantile Head (`src/llamojo/timestral/model.mojo`).
+
 Implements Phase 3 of the Timestral Engine:
 1. `TimestralState`: Pre-allocated activation workspace arena for multi-patch multi-variate execution.
 2. `forward_time_attention`: Multi-head time attention with partial RoPE, DHF causal attention mask,
@@ -30,6 +31,7 @@ from .patch import PatchBuffer, EmbeddedTokens, invert_affine_asinh
 
 @always_inline
 def _sigmoid(x: Float32) -> Float32:
+    """ Compute clamped numerically stable sigmoid `1 / (1 + exp(-x))`."""
     if x >= 20.0:
         return 1.0
     if x <= -20.0:
@@ -39,6 +41,7 @@ def _sigmoid(x: Float32) -> Float32:
 
 @always_inline
 def _softplus(x: Float32) -> Float32:
+    """ Compute clamped numerically stable softplus `log(1 + exp(x))`."""
     if x > 20.0:
         return x
     if x < -20.0:
@@ -69,6 +72,7 @@ struct TimestralThreadScratch(Movable):
     var head_scratch: FloatPtr # (4 * d_model)
 
     def __init__(out self, d_model: Int, mlp_hidden_dim: Int, max_dim: Int):
+        """ Allocate per-thread scratchpad buffers for attention and MLP operations."""
         self.qkv_buf = unsafe_alloc[Float32](3 * d_model)
         self.gate_buf = unsafe_alloc[Float32](d_model)
         self.attn_out = unsafe_alloc[Float32](d_model)
@@ -78,6 +82,7 @@ struct TimestralThreadScratch(Movable):
         self.head_scratch = unsafe_alloc[Float32](4 * d_model)
 
     def free(mut self):
+        """ Free all heap allocations owned by this thread scratchpad."""
         if Int(self.qkv_buf) != 0:
             self.qkv_buf.unsafe_free()
             self.qkv_buf = null_ptr[Float32]()
@@ -123,6 +128,7 @@ struct TimestralState(Movable):
     var thread_scratches: Pointer[TimestralThreadScratch, MutUntrackedOrigin]
 
     def __init__(out self, config: TimestralConfig, max_rows: Int = 16, max_patches: Int = 128):
+        """ Allocate workspace buffers and per-worker thread scratches for Timestral inference."""
         self.max_rows = max_rows
         self.max_patches = max_patches
         self.d_model = config.d_model
@@ -153,6 +159,7 @@ struct TimestralState(Movable):
             )
 
     def free(mut self):
+        """ Release all activation buffers and per-thread scratchpads."""
         if Int(self.norm_x) != 0:
             self.norm_x.unsafe_free()
             self.norm_x = null_ptr[Float32]()

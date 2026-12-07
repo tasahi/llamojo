@@ -1,4 +1,4 @@
-"""Unit tests for Whisper Phase 2 DSP Audio Frontend (`src/llamojo/whisper/audio.mojo`).
+""" Unit tests for Whisper Phase 2 DSP Audio Frontend (`src/llamojo/whisper/audio.mojo`).
 
 Tests:
 1. `WhisperTrigCache`: periodic Hann window and precomputed sin/cos tables (`WHISPER_N_FFT = 400`).
@@ -10,6 +10,7 @@ Tests:
    `/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin` filterbank.
 """
 
+from std.os.path import exists
 from std.testing import assert_true, assert_equal, assert_almost_equal
 from std.memory.alloc import unsafe_alloc
 from std.memory import Pointer
@@ -118,18 +119,37 @@ def assert_Almost_or_le(val: Float32, limit: Float32) raises:
     assert_true(val <= limit)
 
 
+def _resolve_whisper_bin() -> String:
+    if exists("models/ggml-base.en.bin"):
+        return "models/ggml-base.en.bin"
+    return "/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin"
+
+
+def _resolve_jfk_wav() -> String:
+    if exists("data/jfk.wav"):
+        return "data/jfk.wav"
+    if exists("models/jfk.wav"):
+        return "models/jfk.wav"
+    return "/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav"
+
+
 def test_real_jfk_wav_and_whisper_bin_filters() raises:
     print("Testing real WAV loader (jfk.wav) and Whisper .bin filterbank extraction (ggml-base.en.bin)...")
-    var wav_path = "/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav"
-    var bin_path = "/mnt/c/Documents/Programming/whisper.cpp/ggml-base.en.bin"
-
-    var pcm = load_wav_file(wav_path)
-    # jfk.wav is 11.0 seconds at 16,000 Hz = 176,000 samples
-    assert_equal(len(pcm), 176000)
+    var bin_path = _resolve_whisper_bin()
+    var wav_path = _resolve_jfk_wav()
 
     var filters = load_filters_from_whisper_bin(bin_path)
     assert_equal(filters.n_mel, 80)
     assert_equal(filters.n_fft, 201)
+
+    if not exists(wav_path):
+        print("  (Skipping jfk.wav log-mel integration; jfk.wav not found; ggml-base.en.bin filters verified)")
+        filters.free()
+        return
+
+    var pcm = load_wav_file(wav_path)
+    # jfk.wav is 11.0 seconds at 16,000 Hz = 176,000 samples
+    assert_equal(len(pcm), 176000)
 
     var mel = WhisperMel()
     log_mel_spectrogram(pcm, filters, mel, 4)

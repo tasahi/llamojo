@@ -40,7 +40,8 @@ class LlamojoViewCtypes(ctypes.Structure):
 
 
 class TensorView:
-    """ Non-owning descriptor referencing active buffer memory in `llama_context`.\n
+    """ Non-owning descriptor referencing active buffer memory in `llama_context`.
+
     Includes lifetime invalidation via parent generation tag to prevent reading
     stale or deallocated memory after decode/reset operations.
     """
@@ -55,6 +56,7 @@ class TensorView:
         generation: int,
         dtype_name: str = "float32",
     ):
+        """ Initialize a zero-copy tensor view with a parent generation tag."""
         self._parent = parent
         self._data_ptr = data_ptr
         self._shape = shape
@@ -64,6 +66,7 @@ class TensorView:
         self._generation = generation
 
     def _check_valid(self):
+        """ Raise RuntimeError if the parent context was freed or superseded."""
         if self._parent is None:
             raise RuntimeError("View cannot be accessed: parent context was freed.")
         if hasattr(self._parent, "_generation") and self._parent._generation != self._generation:
@@ -74,21 +77,25 @@ class TensorView:
 
     @property
     def data_ptr(self) -> int:
+        """ Return the native buffer memory address after validating lifetime."""
         self._check_valid()
         return self._data_ptr
 
     @property
     def shape(self) -> Tuple[int, ...]:
+        """ Return tensor dimensions tuple after validating lifetime."""
         self._check_valid()
         return self._shape
 
     @property
     def strides(self) -> Tuple[int, ...]:
+        """ Return byte strides tuple after validating lifetime."""
         self._check_valid()
         return self._strides
 
     @property
     def total_elements(self) -> int:
+        """ Return total number of elements in the tensor."""
         self._check_valid()
         tot = 1
         for s in self._shape:
@@ -96,7 +103,8 @@ class TensorView:
         return tot
 
     def as_numpy(self, copy: bool = False, writable: bool = False) -> Any:
-        """ Convert descriptor to a NumPy ndarray without copy (unless copy=True).\n
+        """ Convert descriptor to a NumPy ndarray without copy (unless copy=True).
+
         Args:
             copy: When True, produces a standalone copy detached from the native buffer.
             writable: When False (default), marks the array non-writable to safeguard

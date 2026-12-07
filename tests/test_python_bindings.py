@@ -1,3 +1,5 @@
+""" Unit tests for high-level llamojo Python bindings."""
+
 import os
 import unittest
 from llamojo import Llama
@@ -6,6 +8,7 @@ MODEL_PATH = "data/SmolLM2-135M-Instruct-Q4_K_M.gguf"
 
 
 class TestLlamojoPython(unittest.TestCase):
+    """ Test suite for `llamojo.Llama` Python API compatibility."""
     @classmethod
     def setUpClass(cls):
         if not os.path.exists(MODEL_PATH):
@@ -103,17 +106,22 @@ class TestLlamojoPython(unittest.TestCase):
         self.assertEqual(self.llm.seed, 4242)
 
     def test_from_pretrained(self):
-        from unittest.mock import patch
-        with patch("huggingface_hub.list_repo_files") as mock_list, \
-             patch("huggingface_hub.hf_hub_download") as mock_download:
-            mock_list.return_value = ["SmolLM2-135M-Instruct-Q4_K_M.gguf"]
-            mock_download.return_value = MODEL_PATH
+        """ Verify `Llama.from_pretrained` resolves repository files cleanly."""
+        import sys
+        import types
+        from unittest.mock import MagicMock, patch
+
+        stub_hub = types.ModuleType("huggingface_hub")
+        stub_hub.list_repo_files = MagicMock(return_value=["SmolLM2-135M-Instruct-Q4_K_M.gguf"])
+        stub_hub.hf_hub_download = MagicMock(return_value=MODEL_PATH)
+
+        with patch.dict(sys.modules, {"huggingface_hub": stub_hub}):
             llm = Llama.from_pretrained("HuggingFaceTB/SmolLM2-135M-Instruct-GGUF", filename="*Q4_K_M.gguf", n_ctx=128)
             try:
                 self.assertIsNotNone(llm)
                 self.assertEqual(llm.model_path, os.path.abspath(MODEL_PATH))
-                mock_list.assert_called_once()
-                mock_download.assert_called_once()
+                stub_hub.list_repo_files.assert_called_once()
+                stub_hub.hf_hub_download.assert_called_once()
             finally:
                 llm.close()
 

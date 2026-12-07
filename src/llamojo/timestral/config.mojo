@@ -9,7 +9,7 @@ from ..gguf import GGUFContext, GGUFValueType
 
 
 struct TimestralConfig(Copyable, Movable):
-    """Configuration hyperparameters for Mistral Timestral models."""
+    """ Configuration hyperparameters for Mistral Timestral models."""
     var arch: String
     var name: String
     var patch_size: Int
@@ -32,6 +32,7 @@ struct TimestralConfig(Copyable, Movable):
     var quantile_knots: List[Float32]
 
     def __init__(out self):
+        """ Initialize default Timestral-28M configuration and standard 21 quantile knots."""
         self.arch = "timestral"
         self.name = "timestral-28m"
         self.patch_size = 32

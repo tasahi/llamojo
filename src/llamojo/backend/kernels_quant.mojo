@@ -1,4 +1,5 @@
-""" Unified Quantized Matrix-Vector and Multi-Matrix Multiplication Kernels.\n
+""" Unified Quantized Matrix-Vector and Multi-Matrix Multiplication Kernels.
+
 Consolidates, ports and optimizes:
 - MojoLlama/src/mojollama/mojo_engine/mojo_quant_kernels.mojo
 - MojoLlama/src/mojollama/kernels/kquants.mojo
@@ -1192,7 +1193,7 @@ def matmul_quant_fused[ n: Int, ](
         nc: Int,
         q8_buf: BytePtr = null_ptr[UInt8](),
     ):
-    """ Fused multi-matrix projection across worker row range [row_start, row_end).\n    
+    """ Fused multi-matrix projection across worker row range [row_start, row_end).\n
     Shares input vector `x` loads across registers for `n` projections simultaneously.
     If `q8_buf` is provided and dtype is Q4_K or Q6_K, dispatches hardware AVX2 pmadd dot products.
     """

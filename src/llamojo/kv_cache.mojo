@@ -34,7 +34,8 @@ comptime Int32Ptr = Pointer[Int32, MutUntrackedOrigin]
 # ─── PagedAttention PageTable ────────────────────────────────────────────────
 
 struct PageTable(Movable):
-    """ PagedAttention PageTable ported from cengine_batch_instr.c.\n
+    """ PagedAttention PageTable ported from cengine_batch_instr.c.
+
     Translates logical page indices to physical memory blocks to prevent memory
     fragmentation during variable-length batch generation.
     """
@@ -51,6 +52,7 @@ struct PageTable(Movable):
     var allocated: Bool
 
     def __init__(out self, max_pages: Int, page_size: Int, n_layers: Int, n_kv_heads: Int, head_dim: Int):
+        """ Allocate physical K/V page buffers, logical-to-physical map, and free page stack."""
         self.max_pages = max(1, max_pages)
         self.page_size = max(1, page_size)
         self.n_layers = max(1, n_layers)
@@ -95,6 +97,7 @@ struct PageTable(Movable):
             self.logical_map[unsafe_offset=logical_page] = Int32(physical_page)
 
     def deinit_storage(mut self):
+        """ Free page buffers and metadata arrays if allocated."""
         if self.allocated:
             self.pages_k.unsafe_free()
             self.pages_v.unsafe_free()
@@ -106,17 +109,19 @@ struct PageTable(Movable):
 
 @fieldwise_init
 struct LlamaKVCell(Copyable, Movable):
+    """ Metadata slot tracking token position and owning sequence ID."""
     var pos: llama_pos       # Token sequence position
     var seq_id: llama_seq_id # Sequence ID (e.g. 0 for primary seq, -1 if free)
 
     def __init__(out self):
+        """ Initialize an empty free KV cell with position and sequence ID set to -1."""
         self.pos = -1
         self.seq_id = -1
 
 # ─── Unified KV Cache (F32 and Q8_0) ─────────────────────────────────────────
 
 struct LlamaKVCache(Movable):
-    """Unified KV Cache supporting both F32 and quantized Q8_0 buffers.
+    """ Unified KV Cache supporting both F32 and quantized Q8_0 buffers.
     
     Layout: [n_layers, max_ctx, n_kv_heads * head_dim]
     """
@@ -151,6 +156,7 @@ struct LlamaKVCache(Movable):
             enable_paged: Bool = False,
             shared_kv_layers: Int = 0,
         ):
+        """ Allocate unified F32/Q8_0 K/V buffers, cell metadata, and optional page table."""
         self.max_ctx = max(1, max_ctx)
         self.n_layers = max(1, n_layers)
         self.n_kv_heads = max(1, n_kv_heads)
@@ -251,13 +257,13 @@ struct LlamaKVCache(Movable):
             quantize_row_q8_0(v_in, self.v_q8.unsafe_offset(off_bytes), self.kv_dim)
 
     def clear(mut self):
-        """Clear all slots in KV cache."""
+        """ Clear all slots in KV cache."""
         for i in range(self.max_ctx):
             self.cells[unsafe_offset=i].pos = -1
             self.cells[unsafe_offset=i].seq_id = -1
 
     def seq_rm(mut self, seq_id: llama_seq_id, p0: llama_pos, p1: llama_pos) -> Bool:
-        """Remove slots for sequence `seq_id` in range [p0, p1). If p0 < 0 or p1 < 0, removes all matching seq_id."""
+        """ Remove slots for sequence `seq_id` in range [p0, p1). If p0 < 0 or p1 < 0, removes all matching seq_id."""
         var count = 0
         for i in range(self.max_ctx):
             var cell_seq = self.cells[unsafe_offset=i].seq_id
@@ -270,7 +276,7 @@ struct LlamaKVCache(Movable):
         return count > 0
 
     def seq_cp(mut self, seq_id_src: llama_seq_id, seq_id_dst: llama_seq_id, p0: llama_pos, p1: llama_pos):
-        """Copy sequence slots from `seq_id_src` to `seq_id_dst` for prefix sharing."""
+        """ Copy sequence slots from `seq_id_src` to `seq_id_dst` for prefix sharing."""
         for i in range(self.max_ctx):
             if self.cells[unsafe_offset=i].seq_id == seq_id_src:
                 var pos = self.cells[unsafe_offset=i].pos
@@ -279,14 +285,14 @@ struct LlamaKVCache(Movable):
                     self.cells[unsafe_offset=i].seq_id = seq_id_dst
 
     def seq_keep(mut self, seq_id: llama_seq_id):
-        """Keep only slots belonging to `seq_id`, removing all other sequences."""
+        """ Keep only slots belonging to `seq_id`, removing all other sequences."""
         for i in range(self.max_ctx):
             if self.cells[unsafe_offset=i].seq_id != seq_id:
                 self.cells[unsafe_offset=i].pos = -1
                 self.cells[unsafe_offset=i].seq_id = -1
 
     def seq_add(mut self, seq_id: llama_seq_id, p0: llama_pos, p1: llama_pos, delta: llama_pos):
-        """Shift positions in sequence `seq_id` by `delta` (for context shifting / RoPE rotation)."""
+        """ Shift positions in sequence `seq_id` by `delta` (for context shifting / RoPE rotation)."""
         for i in range(self.max_ctx):
             if self.cells[unsafe_offset=i].seq_id == seq_id:
                 var pos = self.cells[unsafe_offset=i].pos
@@ -294,6 +300,7 @@ struct LlamaKVCache(Movable):
                     self.cells[unsafe_offset=i].pos = pos + delta
 
     def deinit_storage(mut self):
+        """ Release all KV buffers, metadata cells, and page tables if allocated."""
         if self.allocated:
             self.k_f32.unsafe_free()
             self.v_f32.unsafe_free()

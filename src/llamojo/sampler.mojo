@@ -47,16 +47,20 @@ comptime SAMPLER_TYPE_GRAMMAR: Int32 = 8
 
 @fieldwise_init
 struct llama_sampler_params(ImplicitlyCopyable, Copyable, Movable):
+    """ Parameters configuring a sampler chain."""
     var no_perf: Bool
 
     def __init__(out self):
+        """ Initialize sampler parameters with performance profiling enabled."""
         self.no_perf = False
 
 @always_inline
 def llama_sampler_chain_default_params() -> llama_sampler_params:
+    """ Return default `llama_sampler_params`."""
     return llama_sampler_params()
 
 struct llama_sampler(Movable):
+    """ Composable sampler stage or chain holding state for filtering and token selection."""
     var sampler_type: Int32
     # Chain
     var chain_items: List[Pointer[llama_sampler, MutUntrackedOrigin]]
@@ -81,6 +85,7 @@ struct llama_sampler(Movable):
     var vocab_tokens: List[String]
 
     def __init__(out self, sampler_type: Int32):
+        """ Initialize a sampler stage of `sampler_type` with default hyperparameters."""
         self.sampler_type = sampler_type
         self.chain_items = List[Pointer[llama_sampler, MutUntrackedOrigin]]()
         self.k = 40
@@ -102,6 +107,7 @@ comptime llama_sampler_p = Pointer[llama_sampler, MutUntrackedOrigin]
 # ─── Low-level Candidate Sorting & Normalization ─────────────────────────────
 
 def _softmax_token_data(cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin]):
+    """ Compute numerically stable softmax probabilities in-place on `cur_p`."""
     var n = cur_p[].size
     if n <= 0:
         return
@@ -126,7 +132,7 @@ def _softmax_token_data(cur_p: Pointer[llama_token_data_array, MutUntrackedOrigi
         data[unsafe_offset=i].p = data[unsafe_offset=i].p * inv_sum
 
 def _sort_token_data_descending(cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin], top_k: Int = -1):
-    """Sort candidates by logit/prob descending (in-place partial or full selection sort)."""
+    """ Sort candidates by logit/prob descending (in-place partial or full selection sort)."""
     var n = cur_p[].size
     var data = cur_p[].data
     var max_i = n if top_k <= 0 or top_k > n else top_k
@@ -146,6 +152,7 @@ def _sort_token_data_descending(cur_p: Pointer[llama_token_data_array, MutUntrac
 # ─── Sampler Stage Operations ────────────────────────────────────────────────
 
 def _apply_penalties(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin]):
+    """ Apply repetition, frequency, and presence penalties from `prev_tokens` history."""
     var r_pen = smpl[].penalty_repeat
     var f_pen = smpl[].penalty_freq
     var p_pen = smpl[].penalty_present
@@ -177,6 +184,7 @@ def _apply_penalties(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_arra
             data[unsafe_offset=i].logit = logit
 
 def _apply_temperature(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin]):
+    """ Scale candidate logits by `1 / temp`."""
     var t = smpl[].temp
     if t <= Float32(1e-6):
         return
@@ -187,6 +195,7 @@ def _apply_temperature(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_ar
         data[unsafe_offset=i].logit = data[unsafe_offset=i].logit * inv_t
 
 def _apply_top_k(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin]):
+    """ Truncate candidate array to the top `k` highest-logit entries."""
     var k = Int(smpl[].k)
     var n = cur_p[].size
     if k <= 0 or k >= n:
@@ -195,6 +204,7 @@ def _apply_top_k(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, M
     cur_p[].size = k
 
 def _apply_top_p(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin]):
+    """ Apply nucleus (top-p) probability cutoff retaining at least `min_keep` candidates."""
     var p = smpl[].p_val
     var n = cur_p[].size
     if p >= Float32(1.0) or n <= smpl[].min_keep:
@@ -214,6 +224,7 @@ def _apply_top_p(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, M
     cur_p[].size = cutoff
 
 def _apply_min_p(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin]):
+    """ Filter candidates with probability below `min_p * max_prob`."""
     var min_p = smpl[].p_val
     var n = cur_p[].size
     if min_p <= Float32(0.0) or n <= smpl[].min_keep:
@@ -277,7 +288,7 @@ def llama_sampler_init_top_k(k: Int32) -> llama_sampler_p:
     return p
 
 def llama_sampler_init_top_p(p_val: Float32, min_keep: Int = 1) -> llama_sampler_p:
-    """Initialize Nucleus Top-P sampler."""
+    """ Initialize Nucleus Top-P sampler."""
     var p = unsafe_alloc[llama_sampler](1)
     var s = llama_sampler(SAMPLER_TYPE_TOP_P)
     s.p_val = p_val
@@ -286,7 +297,7 @@ def llama_sampler_init_top_p(p_val: Float32, min_keep: Int = 1) -> llama_sampler
     return p
 
 def llama_sampler_init_min_p(p_val: Float32, min_keep: Int = 1) -> llama_sampler_p:
-    """Initialize Min-P sampler."""
+    """ Initialize Min-P sampler."""
     var p = unsafe_alloc[llama_sampler](1)
     var s = llama_sampler(SAMPLER_TYPE_MIN_P)
     s.p_val = p_val
@@ -345,7 +356,7 @@ def llama_sampler_init_grammar(
     return p
 
 def llama_sampler_accept(smpl: llama_sampler_p, token: llama_token):
-    """Inform sampler of selected token to update repetition history and grammar state."""
+    """ Inform sampler of selected token to update repetition history and grammar state."""
     if Int(smpl) == 0:
         return
     if smpl[].sampler_type == SAMPLER_TYPE_CHAIN:
@@ -359,7 +370,7 @@ def llama_sampler_accept(smpl: llama_sampler_p, token: llama_token):
             smpl[].grammar_buffer += smpl[].vocab_tokens[tok_id]
 
 def llama_sampler_apply(smpl: llama_sampler_p, cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin]):
-    """Apply transformation of sampler stage to candidate array."""
+    """ Apply transformation of sampler stage to candidate array."""
     if Int(smpl) == 0 or Int(cur_p) == 0 or cur_p[].size <= 0:
         return
 
@@ -384,7 +395,7 @@ def llama_sampler_sample(
     smpl: llama_sampler_p,
     cur_p: Pointer[llama_token_data_array, MutUntrackedOrigin],
 ) -> llama_token:
-    """Execute the full sampler chain and select a final token ID."""
+    """ Execute the full sampler chain and select a final token ID."""
     if Int(smpl) == 0 or Int(cur_p) == 0 or cur_p[].size <= 0:
         return -1
 
@@ -445,7 +456,7 @@ def llama_sampler_sample(
     return selected_tok
 
 def llama_sampler_free(smpl: llama_sampler_p):
-    """Deallocate sampler and all nested stages in a chain."""
+    """ Deallocate sampler and all nested stages in a chain."""
     if Int(smpl) == 0:
         return
     if smpl[].sampler_type == SAMPLER_TYPE_CHAIN:

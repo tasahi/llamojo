@@ -4,7 +4,13 @@ set -e
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
 
-MOJO_BIN="${MOJO_BIN:-bin/mojo}"
+if [ -z "${MOJO_BIN:-}" ]; then
+    if [ -x "bin/mojo" ]; then
+        MOJO_BIN="bin/mojo"
+    else
+        MOJO_BIN="mojo"
+    fi
+fi
 INCLUDE_FLAGS="-I src -I vendor/llama2.mojo -I vendor/MojoLlama/src"
 
 TESTS=(
@@ -44,7 +50,15 @@ done
 if command -v gcc >/dev/null 2>&1 && [ -f "build/libllamojo.so" ]; then
     echo ""
     echo ">>> Running tests/test_c_abi.c against build/libllamojo.so..."
-    gcc tests/test_c_abi.c -Lbuild -lllamojo -Wl,-rpath,"$SCRIPT_DIR/build" -o tests/test_c_abi_bin
+    MODULAR_LIB_DIR=""
+    if command -v python >/dev/null 2>&1; then
+        MODULAR_LIB_DIR="$(python -c "import pathlib, sysconfig; p = pathlib.Path(sysconfig.get_paths()['purelib']) / 'modular' / 'lib'; print(p if p.is_dir() else '')" 2>/dev/null || true)"
+    fi
+    RPATH_FLAGS=(-Wl,-rpath,"$SCRIPT_DIR/build")
+    if [ -n "$MODULAR_LIB_DIR" ]; then
+        RPATH_FLAGS+=(-Wl,-rpath,"$MODULAR_LIB_DIR")
+    fi
+    gcc tests/test_c_abi.c -Lbuild -lllamojo "${RPATH_FLAGS[@]}" -o tests/test_c_abi_bin
     ./tests/test_c_abi_bin
     rm -f tests/test_c_abi_bin
 fi

@@ -14,12 +14,14 @@ from .vocab import llama_vocab_p
 
 
 struct _SpmSymbol(Copyable, Movable):
+    """ Doubly-linked UTF-8 symbol node used during SentencePiece BPE merging."""
     var text: String
     var prev: Int
     var next: Int
     var n: Int
 
     def __init__(out self, text: String, prev: Int, next: Int):
+        """ Initialize a symbol node with piece text and neighbor indices."""
         self.text = text
         self.prev = prev
         self.next = next
@@ -27,12 +29,14 @@ struct _SpmSymbol(Copyable, Movable):
 
 
 struct _SpmBigram(ImplicitlyCopyable, Copyable, Movable):
+    """ Candidate adjacent symbol pair scored by merge priority or BPE rank."""
     var left: Int
     var right: Int
     var score: Float32
     var size: Int
 
     def __init__(out self, left: Int, right: Int, score: Float32, size: Int):
+        """ Initialize a candidate bigram with symbol indices, score, and byte length."""
         self.left = left
         self.right = right
         self.score = score

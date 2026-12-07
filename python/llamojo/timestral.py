@@ -27,7 +27,8 @@ def target_encode(
         future_codes: Optional[np.ndarray] = None,
         smooth: float = 1.0,
     ) -> tuple[np.ndarray, Optional[np.ndarray]]:
-    """ Per-series smoothed mean-target encoding.\n
+    """ Per-series smoothed mean-target encoding.
+
     Matches upstream `timestral.covariate_encoding.target_encode`:
         (smooth * mean_i + sum_{i,c}) / (smooth + count_{i,c})
     Missing values (NaN) form their own category slot.
@@ -58,6 +59,7 @@ def target_encode(
     nan_slot = len(categories)
 
     def _slots(codes: np.ndarray, cats: np.ndarray, n_slot: int, unseen: Optional[int] = None) -> np.ndarray:
+        """ Map category codes into lookup table slot indices."""
         idx = np.searchsorted(cats, np.nan_to_num(codes, nan=0.0))
         idx = np.minimum(idx, max(len(cats) - 1, 0))
         known = np.isfinite(codes) & (len(cats) > 0)
@@ -82,18 +84,20 @@ class Forecast:
     """ Probabilistic forecast output containing 21 quantiles."""
 
     def __init__(self, lib: ctypes.CDLL, handle: ctypes.c_void_p, shape: tuple[int, int, int, int]):
+        """ Wrap a native Timestral forecast handle with its shape metadata."""
         self._lib = lib
         self._handle = handle
         self.shape = shape  # (batch_size, n_targets, horizon, 21)
 
     def __del__(self):
+        """ Free the native forecast result handle."""
         if hasattr(self, "_handle") and self._handle:
             self._lib.llamojo_timestral_forecast_free(self._handle)
             self._handle = None
 
     @property
     def quantiles(self):
-        """Returns the full (Batch, Targets, Horizon, 21) numpy array view."""
+        """ Returns the full (Batch, Targets, Horizon, 21) numpy array view."""
         if np is None:
             raise ImportError("numpy is required to extract quantile arrays.")
         ptr = self._lib.llamojo_timestral_forecast_get_quantiles(self._handle)
@@ -105,11 +109,11 @@ class Forecast:
 
     @property
     def median(self):
-        """Returns the median prediction (q = 0.50, knot 10) of shape (Batch, Targets, Horizon)."""
+        """ Returns the median prediction (q = 0.50, knot 10) of shape (Batch, Targets, Horizon)."""
         return self.quantiles[..., 10]
 
     def quantile(self, q: float):
-        """Returns or linearly interpolates the prediction at probability quantile level `q`."""
+        """ Returns or linearly interpolates the prediction at probability quantile level `q`."""
         b, v, h, _ = self.shape
         out = np.empty((b, v, h), dtype=np.float32)
         for bi in range(b):
@@ -122,9 +126,10 @@ class Forecast:
 
 
 class Timestral:
-    """High-level Python wrapper for the llamojo Timestral time-series foundation model."""
+    """ High-level Python wrapper for the llamojo Timestral time-series foundation model."""
 
     def __init__(self, model_path: Union[str, os.PathLike], max_rows: int = 16, max_patches: int = 128):
+        """ Load a Timestral GGUF model and configure native inference capacity."""
         self._lib = get_lib()
         self._setup_c_signatures()
 
@@ -134,11 +139,13 @@ class Timestral:
             raise RuntimeError(f"Failed to load Timestral model from {model_path}")
 
     def __del__(self):
+        """ Free the native Timestral model handle."""
         if hasattr(self, "_handle") and self._handle:
             self._lib.llamojo_timestral_free(self._handle)
             self._handle = None
 
     def _setup_c_signatures(self):
+        """ Configure ctypes argument and return types for Timestral C-ABI functions."""
         self._lib.llamojo_timestral_load.argtypes = [ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32]
         self._lib.llamojo_timestral_load.restype = ctypes.c_void_p
 
@@ -291,7 +298,7 @@ class Timestral:
         return Forecast(self._lib, f_handle, (batch_size, n_targets, prediction_length, 21))
 
     def impute(self, data: np.ndarray) -> np.ndarray:
-        """In-place causal imputation of NaN gaps. Returns mutated array."""
+        """ In-place causal imputation of NaN gaps. Returns mutated array."""
         if np is None:
             raise ImportError("numpy is required for imputation.")
 

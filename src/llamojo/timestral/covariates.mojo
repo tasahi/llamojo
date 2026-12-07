@@ -30,14 +30,14 @@ struct TargetEncodingResult(Movable):
     var h_len: Int
     var has_future: Bool
 
-    def __init__(
-            out self,
+    def __init__( out self,
             past_encoded: FloatPtr,
             t_len: Int,
             future_encoded: FloatPtr = null_ptr[Float32](),
             h_len: Int = 0,
             has_future: Bool = False,
         ):
+        """ Initialize container with allocated past and optional future encoded covariate arrays."""
         self.past_encoded = past_encoded
         self.t_len = t_len
         self.future_encoded = future_encoded
@@ -45,6 +45,7 @@ struct TargetEncodingResult(Movable):
         self.has_future = has_future
 
     def free(mut self):
+        """ Free heap-allocated past and future encoded covariate arrays."""
         if Int(self.past_encoded) != 0:
             self.past_encoded.unsafe_free()
             self.past_encoded = null_ptr[Float32]()

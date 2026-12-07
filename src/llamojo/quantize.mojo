@@ -1,4 +1,5 @@
-""" Quantization Pipeline & GGUF Model Converter for llamojo.\n
+""" Quantization Pipeline & GGUF Model Converter for llamojo.
+
 Integrates:
 - MojoLlama/mojo_quantize.mojo block quantization algorithms (Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4)
 - llama.h ABI:
@@ -38,6 +39,7 @@ from .gguf import (
 
 @always_inline
 def encode_f16(f: Float32) -> UInt16:
+    """ Encode a Float32 value into IEEE 754 binary16 bits."""
     if f == Float32(0.0):
         return UInt16(0)
     var sign = UInt16(0)
@@ -379,34 +381,42 @@ def quantize_q6_k_row(
 
 @always_inline
 def _append_u8(mut buf: List[UInt8], v: UInt8):
+    """ Append a single unsigned byte to `buf`."""
     buf.append(v)
 
 @always_inline
 def _append_i8(mut buf: List[UInt8], v: Int8):
+    """ Append a signed 8-bit integer to `buf`."""
     buf.append(UInt8(bitcast[DType.uint8](v)))
 
 @always_inline
 def _append_u16(mut buf: List[UInt8], v: UInt16):
+    """ Append a little-endian uint16 to `buf`."""
     buf.append(UInt8(v & 0xFF))
     buf.append(UInt8((v >> 8) & 0xFF))
 
 @always_inline
 def _append_i16(mut buf: List[UInt8], v: Int16):
+    """ Append a little-endian int16 to `buf`."""
     _append_u16(buf, bitcast[DType.uint16](v))
 
 @always_inline
 def _append_i32(mut buf: List[UInt8], v: Int32):
+    """ Append a little-endian int32 to `buf`."""
     _append_u32(buf, bitcast[DType.uint32](v))
 
 @always_inline
 def _append_i64(mut buf: List[UInt8], v: Int64):
+    """ Append a little-endian int64 to `buf`."""
     _append_u64(buf, bitcast[DType.uint64](v))
 
 @always_inline
 def _append_f64(mut buf: List[UInt8], v: Float64):
+    """ Append a little-endian IEEE 754 float64 to `buf`."""
     _append_u64(buf, bitcast[DType.uint64](v))
 
 def _serialize_gguf_value(mut buf: List[UInt8], v: GGUFValue):
+    """ Serialize a typed `GGUFValue` metadata entry into `buf`."""
     var vt = v.vtype
     _append_u32(buf, vt)
     if vt == GGUFValueType.UINT8:

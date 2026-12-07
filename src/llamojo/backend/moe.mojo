@@ -1,4 +1,5 @@
-""" Sparse Mixture-of-Experts (MoE) Routing and Forward Execution for llamojo.\n
+""" Sparse Mixture-of-Experts (MoE) Routing and Forward Execution for llamojo.
+
 Implements Phase 10 of pure-CPU extension plan:
 - MoE router gating over hidden states (ffn_gate_inp.weight)
 - Softmax over expert routing logits
@@ -35,6 +36,7 @@ struct MoEExpertWeights(ImplicitlyCopyable, Copyable, Movable):
     var dtype: UInt32
 
     def __init__(out self):
+        """ Initialize null expert FFN weight pointers with F32 default dtype."""
         var z: Int = 0
         self.w_gate = BytePtr(unsafe_from_address=z)
         self.w_up = BytePtr(unsafe_from_address=z)
@@ -42,6 +44,7 @@ struct MoEExpertWeights(ImplicitlyCopyable, Copyable, Movable):
         self.dtype = GGMLType.F32
 
     def __init__(out self, w_gate: BytePtr, w_up: BytePtr, w_down: BytePtr, dtype: UInt32):
+        """ Initialize expert FFN weight pointers and quantization dtype."""
         self.w_gate = w_gate
         self.w_up = w_up
         self.w_down = w_down
@@ -57,6 +60,7 @@ struct MoELayerWeights(Movable):
     var experts: List[MoEExpertWeights] # List of individual expert FFN weights
 
     def __init__(out self, n_experts: Int, n_experts_used: Int):
+        """ Initialize an empty MoE layer container with router metadata."""
         var z: Int = 0
         self.w_router = FloatPtr(unsafe_from_address=z)
         self.n_experts = n_experts
@@ -66,10 +70,12 @@ struct MoELayerWeights(Movable):
 # ─── Router & Top-K Softmax Selection ────────────────────────────────────────
 
 struct SelectedExpert(ImplicitlyCopyable, Copyable, Movable):
+    """ Pair of selected expert index and normalized gating weight."""
     var index: Int
     var weight: Float32
 
     def __init__(out self, index: Int, weight: Float32):
+        """ Initialize a selected expert entry with its index and routing weight."""
         self.index = index
         self.weight = weight
 

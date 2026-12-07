@@ -3,13 +3,16 @@
 import ctypes
 import os
 import pathlib
+import site
+import sys
+import sysconfig
 from typing import List, Optional
 
 _lib: Optional[ctypes.CDLL] = None
 
 
 def find_library() -> pathlib.Path:
-    """Locate libllamojo.so relative to repo root, package dir, or environment."""
+    """ Locate libllamojo.so relative to repo root, package dir, or environment."""
     env_path = os.environ.get("LLAMOJO_LIB_PATH")
     if env_path and os.path.exists(env_path):
         return pathlib.Path(env_path).resolve()
@@ -31,29 +34,41 @@ def find_library() -> pathlib.Path:
 
 
 def get_lib() -> ctypes.CDLL:
-    """Initialize and return the CDLL instance."""
+    """ Initialize and return the CDLL instance."""
     global _lib
     if _lib is not None:
         return _lib
 
     # Automatically resolve modular runtime lib dir if needed
-    modular_lib_dirs = [
-        pathlib.Path(p)
-        for p in [
-            "/home/tasahi/miniconda/envs/moj/lib/python3.14/site-packages/modular/lib",
-            os.path.expanduser("~/.modular/lib"),
-        ]
-        if os.path.isdir(p)
-    ]
+    candidate_dirs: List[pathlib.Path] = []
+    purelib = sysconfig.get_paths().get("purelib")
+    if purelib:
+        candidate_dirs.append(pathlib.Path(purelib) / "modular" / "lib")
+    for sp in site.getsitepackages():
+        candidate_dirs.append(pathlib.Path(sp) / "modular" / "lib")
+    prefix_lib = pathlib.Path(sys.prefix) / "lib"
+    if prefix_lib.is_dir():
+        for sp in prefix_lib.glob("python*/site-packages/modular/lib"):
+            candidate_dirs.append(sp)
+    candidate_dirs.append(pathlib.Path(os.path.expanduser("~/.modular/lib")))
+
+    seen_dirs = set()
+    modular_lib_dirs: List[pathlib.Path] = []
+    for d in candidate_dirs:
+        if d.is_dir():
+            resolved = d.resolve()
+            if resolved not in seen_dirs:
+                seen_dirs.add(resolved)
+                modular_lib_dirs.append(resolved)
+
+    rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
     for d in modular_lib_dirs:
-        curr = os.environ.get("LD_LIBRARY_PATH", "")
-        if str(d) not in curr:
-            os.environ["LD_LIBRARY_PATH"] = f"{d}:{curr}" if curr else str(d)
-        for sub in d.glob("libAsyncRT*.so"):
-            try:
-                ctypes.CDLL(str(sub))
-            except Exception:
-                pass
+        for pattern in ("libKGENCompilerRTShared.so", "libAsyncRT*.so"):
+            for sub in sorted(d.glob(pattern)):
+                try:
+                    ctypes.CDLL(str(sub), mode=rtld_global)
+                except Exception:
+                    pass
 
     lib_path = find_library()
     lib = ctypes.CDLL(str(lib_path))

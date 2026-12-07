@@ -5,7 +5,9 @@ from std.memory.alloc import unsafe_alloc
 from std.memory import unsafe_memset_zero
 from std.math import isnan, isinf
 from std.time import perf_counter_ns
+from std.ffi import external_call
 
+from llamojo.gguf import _cstr_alloc
 from llamojo.timestral import TimestralForecaster
 
 
@@ -13,6 +15,13 @@ def main() raises:
     print("=== Running Timestral Multithreaded Parallelization Test (Gap C) ===")
 
     var model_path = "/tmp/synth_f32.gguf"
+    var py_cmd = _cstr_alloc(
+        "python tools/convert_timestral_to_gguf.py --synthetic --out " + model_path
+    )
+    var ret = external_call["system", Int32](py_cmd)
+    py_cmd.unsafe_free()
+    if ret != 0:
+        raise Error("Failed to execute python converter for synthetic F32 model")
 
     # 1. Load Forecaster with multi-variate capacity
     var forecaster = TimestralForecaster.from_gguf(model_path, max_rows=32, max_patches=128)

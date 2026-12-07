@@ -18,7 +18,7 @@ def main() raises:
 
     # 1. Generate Q8_0 synthetic model via convert_timestral_to_gguf.py if needed
     var py_cmd = _cstr_alloc(
-        "/home/tasahi/miniconda/envs/moj/bin/python tools/convert_timestral_to_gguf.py"
+        "python tools/convert_timestral_to_gguf.py"
         + " --synthetic --out " + q8_model_path + " --precision q8_0"
     )
     var ret = external_call["system", Int32](py_cmd)

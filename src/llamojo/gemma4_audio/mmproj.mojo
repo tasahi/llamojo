@@ -31,7 +31,7 @@ comptime GEMMA4_AUDIO_NORM_EPS: Float32 = 1e-6
 # ─── ClippableLinear Clamp Descriptor ────────────────────────────────────────
 
 struct Gemma4AudioClampInfo(Copyable, Movable):
-    """Per-weight input/output clamping bounds for `ClippableLinear` layers."""
+    """ Per-weight input/output clamping bounds for `ClippableLinear` layers."""
     var inp_min: Float32
     var inp_max: Float32
     var out_min: Float32
@@ -40,6 +40,7 @@ struct Gemma4AudioClampInfo(Copyable, Movable):
     var has_out_clamp: Bool
 
     def __init__(out self):
+        """ Initialize unbounded clamping limits with clamping flags disabled."""
         self.inp_min = -GEMMA4_AUDIO_FLT_MAX
         self.inp_max = GEMMA4_AUDIO_FLT_MAX
         self.out_min = -GEMMA4_AUDIO_FLT_MAX
@@ -48,13 +49,14 @@ struct Gemma4AudioClampInfo(Copyable, Movable):
         self.has_out_clamp = False
 
     def is_active(self) -> Bool:
+        """ Return True if either input or output clamping is enabled."""
         return self.has_inp_clamp or self.has_out_clamp
 
 
 # ─── GGUF Tensor Handle ──────────────────────────────────────────────────────
 
 struct Gemma4AudioTensor(Copyable, Movable):
-    """Non-owning descriptor for a tensor mapped inside `Gemma4AudioMmproj.gguf`."""
+    """ Non-owning descriptor for a tensor mapped inside `Gemma4AudioMmproj.gguf`."""
     var ptr: BytePtr
     var dtype: UInt32
     var ne0: Int
@@ -65,6 +67,7 @@ struct Gemma4AudioTensor(Copyable, Movable):
     var clamp: Gemma4AudioClampInfo
 
     def __init__(out self):
+        """ Initialize an empty null tensor descriptor."""
         self.ptr = null_ptr[UInt8]()
         self.dtype = GGMLType.F32
         self.ne0 = 0
@@ -75,16 +78,18 @@ struct Gemma4AudioTensor(Copyable, Movable):
         self.clamp = Gemma4AudioClampInfo()
 
     def is_present(self) -> Bool:
+        """ Return True when the tensor points to mapped weight data."""
         return Int(self.ptr) != 0
 
     def as_f32_ptr(self) -> FloatPtr:
+        """ Return the tensor data pointer bitcast to `FloatPtr`."""
         return self.ptr.unsafe_bitcast[Float32]()
 
 
 # ─── Configuration & Layer Weights ───────────────────────────────────────────
 
 struct Gemma4AudioConfig(Copyable, Movable):
-    """Configuration for the Gemma 4 E2B (`gemma4a`) USM Conformer audio encoder."""
+    """ Configuration for the Gemma 4 E2B (`gemma4a`) USM Conformer audio encoder."""
     var projector_type: String
     var has_audio_encoder: Bool
     var n_embd: Int
@@ -102,6 +107,7 @@ struct Gemma4AudioConfig(Copyable, Movable):
     var residual_weight: Float32
 
     def __init__(out self):
+        """ Initialize default Gemma 4 E2B Conformer encoder configuration."""
         self.projector_type = "gemma4a"
         self.has_audio_encoder = True
         self.n_embd = 1024
@@ -120,7 +126,7 @@ struct Gemma4AudioConfig(Copyable, Movable):
 
 
 struct Gemma4AudioLayerWeights(Copyable, Movable):
-    """Weights for a single Gemma 4 (`gemma4a`) Conformer block (`a.blk.{il}.*`)."""
+    """ Weights for a single Gemma 4 (`gemma4a`) Conformer block (`a.blk.{il}.*`)."""
     # FFN 1 (half-step)
     var ff_norm_w: Gemma4AudioTensor
     var ff_up_w: Gemma4AudioTensor
@@ -165,6 +171,7 @@ struct Gemma4AudioLayerWeights(Copyable, Movable):
     var ln_2_w: Gemma4AudioTensor
 
     def __init__(out self):
+        """ Initialize an empty Conformer block weight set."""
         self.ff_norm_w = Gemma4AudioTensor()
         self.ff_up_w = Gemma4AudioTensor()
         self.ff_up_b = Gemma4AudioTensor()
@@ -201,7 +208,7 @@ struct Gemma4AudioLayerWeights(Copyable, Movable):
 
 
 struct Gemma4AudioMmproj(Movable):
-    """Loaded `gemma4a` multimodal audio projector GGUF context and bound tensors."""
+    """ Loaded `gemma4a` multimodal audio projector GGUF context and bound tensors."""
     var gguf: GGUFContext
     var config: Gemma4AudioConfig
 
@@ -227,6 +234,7 @@ struct Gemma4AudioMmproj(Movable):
     var clamp_count: Int
 
     def __init__(out self, var gguf: GGUFContext, var config: Gemma4AudioConfig):
+        """ Initialize an audio projector container taking ownership of `gguf` and `config`."""
         self.gguf = gguf^
         self.config = config^
         self.sscp_conv_w0 = Gemma4AudioTensor()
@@ -245,16 +253,19 @@ struct Gemma4AudioMmproj(Movable):
         self.clamp_count = 0
 
     def free(mut self):
+        """ Release the underlying mmproj GGUF memory mapping."""
         self.gguf.free()
 
 
 # ─── Internal Scalar & Tensor Binding Helpers ────────────────────────────────
 
 struct _ScalarReadResult(Copyable, Movable):
+    """ Result of reading an optional 1-element scalar tensor from GGUF."""
     var value: Float32
     var found: Bool
 
     def __init__(out self, value: Float32, found: Bool):
+        """ Store scalar value and whether the tensor was found in GGUF."""
         self.value = value
         self.found = found
 
@@ -264,6 +275,7 @@ def _read_gguf_scalar_f32(
         name: String,
         default_val: Float32,
     ) raises -> _ScalarReadResult:
+    """ Read a 1-element F32/F16/BF16 scalar tensor from `gguf`, returning `default_val` if missing."""
     if not gguf.has_tensor(name):
         return _ScalarReadResult(default_val, False)
 
@@ -289,6 +301,7 @@ def _read_gguf_scalar_f32(
 
 
 def _load_clamp_info(gguf: GGUFContext, weight_name: String) raises -> Gemma4AudioClampInfo:
+    """ Load optional input/output min/max clamping bounds associated with `weight_name`."""
     var clamp = Gemma4AudioClampInfo()
     if not weight_name.endswith(".weight"):
         return clamp^
@@ -317,6 +330,7 @@ def _bind_tensor(
         load_clamp: Bool,
         mut clamp_count: Int,
     ) raises -> Gemma4AudioTensor:
+    """ Bind tensor `name` from `gguf` with optional `ClippableLinear` clamping bounds."""
     if not gguf.has_tensor(name):
         if required:
             raise Error("Missing required gemma4a mmproj tensor: " + name)

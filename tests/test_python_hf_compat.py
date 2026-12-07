@@ -137,14 +137,32 @@ class TestSpeechSeq2SeqCompat(unittest.TestCase):
         self.assertTrue(fake_w.closed)
 
     def test_resolve_path_missing_leading_slash_and_load_audio_16k(self):
+        """ Verify `_resolve_path` restores a missing leading slash and `load_audio_16k` decodes 16 kHz WAVs."""
+        import os
+        import tempfile
+        import wave
         from llamojo.whisper import _resolve_path, load_audio_16k
 
-        # Missing leading slash on 'mnt/c/...' should resolve to '/mnt/c/...'
-        resolved = _resolve_path("mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav")
-        self.assertEqual(resolved, "/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            wav_path = os.path.join(tmpdir, "sample_16k.wav")
+            with wave.open(wav_path, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(b"\x00\x00" * 1600)
 
-        pcm = load_audio_16k(resolved)
-        self.assertEqual(len(pcm), 176000)
+            resolved = _resolve_path(wav_path.lstrip("/"))
+            self.assertEqual(resolved, wav_path)
+
+            pcm = load_audio_16k(resolved)
+            self.assertEqual(len(pcm), 1600)
+
+        jfk_path = "/mnt/c/Documents/Programming/whisper.cpp/samples/jfk.wav"
+        if os.path.exists(jfk_path):
+            resolved_jfk = _resolve_path(jfk_path.lstrip("/"))
+            self.assertEqual(resolved_jfk, jfk_path)
+            pcm_jfk = load_audio_16k(resolved_jfk)
+            self.assertEqual(len(pcm_jfk), 176000)
 
 
 if __name__ == "__main__":

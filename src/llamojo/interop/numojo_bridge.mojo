@@ -33,6 +33,7 @@ struct NuMojoNDArrayView(Copyable, Movable):
     var is_view: Bool
 
     def __init__(out self, ptr: FloatPtr, rows: Int, cols: Int):
+        """ Initialize a 2D row-major non-owning NDArray view over `ptr`."""
         self.data_ptr = ptr
         self.rows = rows
         self.cols = cols
@@ -53,6 +54,7 @@ struct NuMojoNDArrayView(Copyable, Movable):
 
     @always_inline
     def raw_byte_ptr(self) -> BytePtr:
+        """ Return the underlying buffer pointer bitcast to `BytePtr`."""
         return self.data_ptr.unsafe_bitcast[UInt8]()
 
 def memory_view_to_numojo_2d(view: TensorMemoryView) raises -> NuMojoNDArrayView:

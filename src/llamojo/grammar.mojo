@@ -1,4 +1,5 @@
-""" GBNF Grammar Engine & Schema Parsing Filter for llamojo.\n
+""" GBNF Grammar Engine & Schema Parsing Filter for llamojo.
+
 Implements Phase 9 of the pure-CPU extension plan:
 - GBNF Grammar parser (rules, alternations, ranges, sequences, literals)
 - Pushdown Automaton (PDA) matching engine for character streams
@@ -33,6 +34,7 @@ struct GbnfElement(ImplicitlyCopyable, Copyable, Movable):
     var value: UInt32  # Character code or rule index
 
     def __init__(out self, elem_type: Int32, value: UInt32):
+        """ Initialize a GBNF element with type tag and character or rule value."""
         self.elem_type = elem_type
         self.value = value
 
@@ -45,6 +47,7 @@ struct GbnfRule(Movable):
     var elements: List[GbnfElement]
 
     def __init__(out self, name: String):
+        """ Initialize an empty named GBNF rule."""
         self.name = name
         self.elements = List[GbnfElement]()
 
@@ -59,6 +62,7 @@ struct GbnfGrammar(Movable):
     var is_active: Bool
 
     def __init__(out self):
+        """ Initialize an empty compiled GBNF grammar state machine."""
         self.rules = List[GbnfRule]()
         self.rule_names = Dict[String, Int]()
         self.root_rule_id = 0
@@ -66,6 +70,7 @@ struct GbnfGrammar(Movable):
         self.is_active = False
 
     def add_rule(mut self, name: String) -> Int:
+        """ Register or return the rule ID for `name`."""
         var opt = self.rule_names.find(name)
         if opt:
             return opt.value()
@@ -75,26 +80,32 @@ struct GbnfGrammar(Movable):
         return rid
 
     def add_char(mut self, rule_id: Int, ch: UInt8):
+        """ Append a single literal character element to `rule_id`."""
         self.rules[rule_id].elements.append(GbnfElement(GBNF_ELEMENT_CHAR, UInt32(ch)))
 
     def add_range(mut self, rule_id: Int, ch_start: UInt8, ch_end: UInt8):
+        """ Append an inclusive character range `[ch_start, ch_end]` to `rule_id`."""
         self.rules[rule_id].elements.append(GbnfElement(GBNF_ELEMENT_CHAR, UInt32(ch_start)))
         self.rules[rule_id].elements.append(GbnfElement(GBNF_ELEMENT_CHAR_RNG_UPPER, UInt32(ch_end)))
 
     def add_rule_ref(mut self, rule_id: Int, target_rule_id: Int):
+        """ Append a reference to `target_rule_id` inside `rule_id`."""
         self.rules[rule_id].elements.append(GbnfElement(GBNF_ELEMENT_RULE_REF, UInt32(target_rule_id)))
 
     def add_alt(mut self, rule_id: Int):
+        """ Append an alternation separator (`|`) to `rule_id`."""
         self.rules[rule_id].elements.append(GbnfElement(GBNF_ELEMENT_ALT, UInt32(0)))
 
     def add_end(mut self, rule_id: Int):
+        """ Append a rule termination marker to `rule_id`."""
         self.rules[rule_id].elements.append(GbnfElement(GBNF_ELEMENT_END, UInt32(0)))
 
     def accept_token_str(mut self, piece: String):
-        """Append accepted token piece to active buffer."""
+        """ Append accepted token piece to active buffer."""
         self.current_buffer += piece
 
     def reset(mut self):
+        """ Clear the accumulated accepted-token buffer."""
         self.current_buffer = ""
 
 # ─── Built-in Schema Grammar Generators ──────────────────────────────────────
@@ -124,7 +135,7 @@ def grammar_create_float() -> GbnfGrammar:
 # ─── GBNF Specification Parser ───────────────────────────────────────────────
 
 def parse_gbnf(grammar_str: String) -> GbnfGrammar:
-    """Parse a GBNF grammar specification string into compiled rules."""
+    """ Parse a GBNF grammar specification string into compiled rules."""
     var g = GbnfGrammar()
     g.is_active = True
     g.root_rule_id = g.add_rule("root")
@@ -181,7 +192,7 @@ def is_prefix_valid_json(s: String) -> Bool:
     return True
 
 def is_prefix_valid_integer(s: String) -> Bool:
-    """Check if string `s` is a valid prefix of an integer."""
+    """ Check if string `s` is a valid prefix of an integer."""
     var blen = s.byte_length()
     if blen == 0:
         return True

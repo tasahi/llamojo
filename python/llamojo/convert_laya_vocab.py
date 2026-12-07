@@ -1,4 +1,4 @@
-"""Convert a Laya checkpoint's tokenizer to a vocabulary-only GGUF for llamojo.
+""" Convert a Laya checkpoint's tokenizer to a vocabulary-only GGUF for llamojo.
 
 Laya multilingual ships a Hugging Face `tokenizer/tokenizer.json` (mmBERT / Gemma-2 BPE:
 `Replace(" " -> "▁")` normalizer, `Metaspace(prepend_scheme="always", split=True)`
@@ -24,6 +24,7 @@ import gguf
 
 
 def convert(model_dir: str, out_path: str) -> None:
+    """ Write a vocabulary-only GGUF file from a Laya checkpoint directory."""
     tok_dir = os.path.join(model_dir, "tokenizer")
     with open(os.path.join(tok_dir, "tokenizer.json"), encoding="utf-8") as f:
         tj = json.load(f)
@@ -73,6 +74,7 @@ def convert(model_dir: str, out_path: str) -> None:
         merges.append(a + " " + b)
 
     def tid(name):
+        """ Look up the token ID for a special token field in `tokenizer_config.json`."""
         piece = tcfg.get(name)
         if isinstance(piece, dict):
             piece = piece.get("content")

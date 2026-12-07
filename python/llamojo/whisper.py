@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import shutil
 import subprocess
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Sequence, Union
@@ -65,7 +66,24 @@ def load_audio_16k(file_path: str) -> Any:
         finally:
             container.close()
 
-    # Fallback to ffmpeg CLI if installed
+    # Fallback to ffmpeg CLI if installed, or stdlib wave for 16 kHz mono PCM WAV
+    if shutil.which("ffmpeg") is None:
+        if file_path.lower().endswith(".wav"):
+            import struct
+            import wave
+
+            with wave.open(file_path, "rb") as wf:
+                if wf.getnchannels() == 1 and wf.getframerate() == 16000 and wf.getsampwidth() == 2:
+                    raw = wf.readframes(wf.getnframes())
+                    if _np is not None:
+                        return _np.frombuffer(raw, dtype=_np.int16).astype(_np.float32) / 32768.0
+                    n_samples = len(raw) // 2
+                    ints = struct.unpack(f"<{n_samples}h", raw)
+                    return [x / 32768.0 for x in ints]
+        raise RuntimeError(
+            f"Failed to decode audio file '{file_path}'. Install 'av' (PyAV) or 'ffmpeg'."
+        )
+
     cmd = [
         "ffmpeg",
         "-nostdin",
@@ -119,6 +137,7 @@ class WhisperSegmentResult:
         return self.t1 / 100.0
 
     def to_dict(self) -> Dict[str, Any]:
+        """ Convert segment fields into a plain dictionary."""
         return {
             "t0": self.t0,
             "t1": self.t1,
@@ -135,6 +154,7 @@ class Whisper:
     """
 
     def __init__(self, model_path: str, n_threads: int = 0):
+        """ Load a Whisper `.bin` or `.gguf` model via `libllamojo.so`."""
         self.model_path = _resolve_path(model_path)
         self.n_threads = int(n_threads)
         if not os.path.exists(self.model_path):
@@ -152,20 +172,24 @@ class Whisper:
             raise RuntimeError(f"Failed to load Whisper model from: {self.model_path}")
 
     def __del__(self) -> None:
+        """ Destructor ensuring native Whisper resources are freed."""
         self.close()
 
     def close(self) -> None:
+        """ Free the native Whisper context if open."""
         if hasattr(self, "_ctx") and self._ctx:
             self._lib.whisper_free(self._ctx)
             self._ctx = None
 
     @property
     def is_multilingual(self) -> bool:
+        """ Return True if the loaded Whisper model supports multiple languages."""
         if not self._ctx:
             return False
         return bool(self._lib.whisper_is_multilingual(self._ctx))
 
     def _collect_segments(self) -> List[WhisperSegmentResult]:
+        """ Collect all decoded transcription segments from the native context."""
         n_seg = int(self._lib.whisper_full_n_segments(self._ctx))
         segments: List[WhisperSegmentResult] = []
         for i in range(n_seg):
@@ -176,19 +200,18 @@ class Whisper:
             segments.append(WhisperSegmentResult(t0=t0, t1=t1, text=txt))
         return segments
 
-    def transcribe(
-        self,
-        audio: Union[str, Sequence[float], Any],
-        language: str = "auto",
-        initial_prompt: Optional[str] = None,
-        no_timestamps: bool = False,
-        no_context: bool = False,
-        translate: bool = False,
-        offset_ms: int = 0,
-        duration_ms: int = 0,
-        verbose: bool = True,
-        n_threads: Optional[int] = None,
-    ) -> Dict[str, Any]:
+    def transcribe( self,
+            audio: Union[str, Sequence[float], Any],
+            language: str = "auto",
+            initial_prompt: Optional[str] = None,
+            no_timestamps: bool = False,
+            no_context: bool = False,
+            translate: bool = False,
+            offset_ms: int = 0,
+            duration_ms: int = 0,
+            verbose: bool = True,
+            n_threads: Optional[int] = None,
+        ) -> Dict[str, Any]:
         """ Transcribe an audio file path (`.mp3`, `.wav`, `.flac`, `.m4a`, etc.) or a
         16 kHz mono float32 PCM sequence/ndarray.
 

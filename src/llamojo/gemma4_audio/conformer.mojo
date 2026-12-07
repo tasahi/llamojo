@@ -42,12 +42,14 @@ struct Gemma4AudioEmbeddings(Movable):
     var capacity: Int
 
     def __init__(out self):
+        """ Initialize an empty audio embedding buffer."""
         self.n_tokens = 0
         self.dim = 0
         self.data = null_ptr[Float32]()
         self.capacity = 0
 
     def resize(mut self, n_tokens: Int, dim: Int):
+        """ Ensure buffer capacity for at least `n_tokens * dim` floats."""
         self.n_tokens = n_tokens
         self.dim = dim
         var needed = n_tokens * dim
@@ -58,6 +60,7 @@ struct Gemma4AudioEmbeddings(Movable):
             self.capacity = needed
 
     def free(mut self):
+        """ Free the owned audio embedding buffer and reset dimensions."""
         if Int(self.data) != 0:
             self.data.unsafe_free()
             self.data = null_ptr[Float32]()
@@ -70,6 +73,7 @@ struct Gemma4AudioEmbeddings(Movable):
 
 @always_inline
 def _alloc_or_grow(mut ptr: FloatPtr, mut cur_cap: Int, needed: Int):
+    """ Grow `ptr` capacity to at least `needed` Float32 elements."""
     if needed > cur_cap:
         if Int(ptr) != 0:
             ptr.unsafe_free()
@@ -79,6 +83,7 @@ def _alloc_or_grow(mut ptr: FloatPtr, mut cur_cap: Int, needed: Int):
 
 @always_inline
 def _free_float_buf(mut ptr: FloatPtr, mut cur_cap: Int):
+    """ Free `ptr` if non-null and reset `cur_cap` to zero."""
     if Int(ptr) != 0:
         ptr.unsafe_free()
         ptr = null_ptr[Float32]()
@@ -170,6 +175,7 @@ struct Gemma4AudioEncoderArena(Movable):
     var cap_attn_probs: Int
 
     def __init__(out self):
+        """ Initialize an empty zero-allocation Conformer scratch arena."""
         self.alloc_count = 0
         self.max_mel = 0
         self.max_frames = 0
@@ -253,6 +259,7 @@ struct Gemma4AudioEncoderArena(Movable):
             n_pos: Int,
             n_workers: Int,
         ):
+        """ Ensure all Conformer scratch buffers accommodate the given audio dimensions and worker count."""
         var n_embd = mm.config.n_embd
         var n_ff = mm.config.n_ff
         var head_dim = mm.config.head_dim
@@ -375,6 +382,7 @@ struct Gemma4AudioEncoderArena(Movable):
             self.rpe_n_embd = n_embd
 
     def free(mut self):
+        """ Release all scratchpad buffers owned by the Conformer arena."""
         _free_float_buf(self.sscp_in, self.cap_sscp_in)
         _free_float_buf(self.sscp_c0, self.cap_sscp_c0)
         _free_float_buf(self.sscp_c1, self.cap_sscp_c1)
@@ -424,6 +432,7 @@ struct Gemma4AudioEncoderArena(Movable):
 
 @always_inline
 def _read_elem_f32(ptr: BytePtr, dtype: UInt32, idx: Int) -> Float32:
+    """ Read element `idx` as Float32 from an F32, F16, or BF16 buffer."""
     if dtype == GGMLType.F32:
         return ptr.unsafe_bitcast[Float32]()[unsafe_offset=idx]
     elif dtype == GGMLType.F16:
@@ -434,6 +443,7 @@ def _read_elem_f32(ptr: BytePtr, dtype: UInt32, idx: Int) -> Float32:
 
 
 def _unpack_tensor_f32(t: Gemma4AudioTensor, dst: FloatPtr, count: Int) raises:
+    """ Unpack `count` elements from `t` (F32, F16, or BF16) into `dst`."""
     if not t.is_present():
         return
     if t.dtype == GGMLType.F32:
@@ -531,6 +541,7 @@ def _clippable_matmul_seq_mt(
         worker_stride: Int,
         n_workers: Int,
     ):
+    """ Run multi-threaded `ClippableLinear` matrix multiplication across `n_seq` tokens."""
     var w_ptr = w.ptr
     var w_dtype = w.dtype
     var row_bytes = Int(ggml_type_size_in_bytes(w_dtype, UInt64(n_in)))
@@ -593,6 +604,7 @@ def _rms_norm_seq_mt(
         eps: Float32,
         n_workers: Int,
     ):
+    """ Apply RMS normalization in parallel across `n_seq` positions."""
     var nw = n_workers if n_seq > n_workers else n_seq
     if nw < 1:
         nw = 1
@@ -637,6 +649,7 @@ def _conv2d_stride2_pad1_relu_norm_mt(
         eps: Float32,
         n_workers: Int,
     ):
+    """ Run stride-2 pad-1 Conv2D followed by layer norm and ReLU across `c_out` channels."""
     var h_out = (h_in - 1) // 2 + 1
     var w_out = (w_in - 1) // 2 + 1
     var hw_in = h_in * w_in
@@ -718,6 +731,7 @@ def _conv2d_stride2_pad1_relu_norm_mt(
 
 
 def _silu_inplace_mt(buf: FloatPtr, n_elems: Int, n_workers: Int):
+    """ Apply SiLU activation in-place over `n_elems` elements in parallel."""
     var nw = n_workers if n_elems > n_workers * 256 else 1
     if nw < 1:
         nw = 1
@@ -745,6 +759,7 @@ def _add_scaled_residual_mt(
         n_elems: Int,
         n_workers: Int,
     ):
+    """ Accumulate `residual[i] += scale * delta[i]` in parallel."""
     var nw = n_workers if n_elems > n_workers * 256 else 1
     if nw < 1:
         nw = 1
@@ -780,6 +795,7 @@ def _run_conformer_ffn(
         res_weight: Float32,
         n_workers: Int,
     ) raises:
+    """ Execute one half-step Conformer feed-forward block with residual scaling."""
     _unpack_tensor_f32(norm_w, arena.norm_w_buf, n_embd)
     _rms_norm_seq_mt(
         arena.tmp_norm,
@@ -854,6 +870,7 @@ def _run_conformer_attn(
         softcap: Float32,
         n_workers: Int,
     ) raises:
+    """ Execute chunked local causal self-attention with relative positional bias and softcap."""
     var norm_src = residual
     if pre_norm_w.is_present():
         _unpack_tensor_f32(pre_norm_w, arena.norm_w_buf, n_embd)
@@ -1060,6 +1077,7 @@ def _run_conformer_conv_module(
         eps: Float32,
         n_workers: Int,
     ) raises:
+    """ Execute Conformer causal depthwise convolution module with GLU gating and normalization."""
     _unpack_tensor_f32(pre_conv_norm_w, arena.norm_w_buf, n_embd)
     _rms_norm_seq_mt(
         arena.tmp_norm,

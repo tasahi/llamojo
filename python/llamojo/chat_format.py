@@ -31,6 +31,7 @@ _CHAT_FORMATTERS: Dict[str, ChatFormatter] = {}
 def register_chat_format(name: str):
     """ Decorator to register a chat formatter function by name."""
     def decorator(fn: ChatFormatter) -> ChatFormatter:
+        """ Register `fn` under `name` in `_CHAT_FORMATTERS` and return it."""
         _CHAT_FORMATTERS[name] = fn
         return fn
     return decorator
@@ -145,6 +146,7 @@ class Jinja2ChatFormatter:
             add_generation_prompt: bool = True,
             stop_tokens: Optional[List[str]] = None,
         ):
+        """ Compile a Jinja2 chat template with EOS/BOS tokens and stop conditions."""
         if not _JINJA2_AVAILABLE:
             raise ImportError(
                 "jinja2 is required for Jinja2ChatFormatter. "
@@ -169,7 +171,9 @@ class Jinja2ChatFormatter:
             messages: Sequence[Dict[str, Any]],
             **kwargs: Any,
         ) -> ChatFormatterResponse:
+        """ Render chat messages using the compiled Jinja2 template."""
         def raise_exception(message: str):
+            """ Raise ValueError from inside Jinja2 template execution."""
             raise ValueError(message)
 
         prompt = self._compiled.render(

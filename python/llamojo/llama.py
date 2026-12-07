@@ -1,4 +1,4 @@
-"""llamojo: High-level Python interface compatible with llama-cpp-python."""
+""" llamojo: High-level Python interface compatible with llama-cpp-python."""
 
 import ctypes
 import json
@@ -33,6 +33,7 @@ class LogitsProcessorList(List[LogitsProcessor]):
     """ Chain of logits processors matching llama_cpp.LogitsProcessorList."""
 
     def __call__(self, input_ids: Sequence[int], scores: Any) -> Any:
+        """ Apply each processor in the list sequentially to `scores`."""
         for processor in self:
             scores = processor(input_ids, scores)
         return scores
@@ -42,11 +43,13 @@ class MinTokensLogitsProcessor:
     """ Logits processor preventing EOS token generation until min_tokens is reached."""
 
     def __init__(self, min_tokens: int, token_eos: int):
+        """ Configure minimum generated tokens before allowing `token_eos`."""
         self.min_tokens = min_tokens
         self.token_eos = token_eos
         self.prompt_tokens: Optional[int] = None
 
     def __call__(self, input_ids: Sequence[int], scores: Any) -> Any:
+        """ Suppress EOS logit until `min_tokens` tokens have been generated."""
         if self.prompt_tokens is None:
             self.prompt_tokens = len(input_ids)
         if len(input_ids) - self.prompt_tokens < self.min_tokens:
@@ -64,6 +67,7 @@ class _CallableInt(int):
     """
 
     def __call__(self) -> int:
+        """ Return the integer value when invoked as a zero-argument callable."""
         return int(self)
 
 
@@ -71,6 +75,7 @@ class LlamaGrammar:
     """ GBNF Grammar constraint parser matching llama_cpp.LlamaGrammar."""
 
     def __init__(self, grammar_str: str):
+        """ Compile a GBNF grammar string into a native `llama_grammar` handle."""
         self.grammar_str = grammar_str
         self._lib = get_lib()
         c_str = grammar_str.encode("utf-8")
@@ -79,15 +84,18 @@ class LlamaGrammar:
             raise RuntimeError(f"Failed to parse GBNF grammar: {grammar_str}")
 
     def __del__(self):
+        """ Destructor freeing the native grammar handle."""
         self.close()
 
     def close(self):
+        """ Release the native `llama_grammar` handle."""
         if hasattr(self, "_handle") and self._handle:
             self._lib.llama_grammar_free(self._handle)
             self._handle = None
 
     @classmethod
     def from_string(cls, grammar_str: str) -> "LlamaGrammar":
+        """ Construct a `LlamaGrammar` from a GBNF grammar specification string."""
         return cls(grammar_str)
 
     @classmethod
@@ -110,6 +118,7 @@ class LlamaState:
             llama_state_size: int,
             seed: int,
         ):
+        """ Store serialized tokens, logits, native KV state bytes, and RNG seed."""
         self.input_ids = input_ids
         self.scores = scores
         self.n_tokens = n_tokens
@@ -131,7 +140,8 @@ class Llama:
             *args: Any,
             **kwargs: Any,
         ) -> "Llama":
-        """ Download a .gguf model from Hugging Face Hub and load it.\n
+        """ Download a .gguf model from Hugging Face Hub and load it.
+
         Matches llama_cpp.Llama.from_pretrained.
 
         Args:
@@ -254,6 +264,7 @@ class Llama:
             verbose: bool = False,
             **kwargs: Any,
         ):
+        """ Load a GGUF model file and initialize an inference context."""
         self.model_path = os.path.abspath(model_path)
         self._n_ctx = n_ctx
         self._n_batch = n_batch
@@ -426,6 +437,7 @@ class Llama:
         self.seed = seed
 
     def __del__(self):
+        """ Destructor ensuring native context, vocabulary, and model are freed."""
         self.close()
 
     def close(self):
@@ -536,7 +548,7 @@ class Llama:
             processors: Optional[Sequence[Callable[[Sequence[int], Any], Any]]] = None,
             logit_bias: Optional[Dict[int, float]] = None,
         ):
-        """Apply custom logit bias and logits processors in-place."""
+        """ Apply custom logit bias and logits processors in-place."""
         if not processors and not logit_bias:
             return
 
@@ -926,6 +938,7 @@ class Llama:
             logit_bias: Optional[Dict[int, float]] = None,
             **kwargs: Any,
         ) -> Union[Dict[str, Any], Iterator[Dict[str, Any]]]:
+        """ Alias for `create_completion`, matching `llama_cpp.Llama.__call__`."""
         return self.create_completion(
             prompt=prompt,
             suffix=suffix,

@@ -38,6 +38,7 @@ class SafetensorsFile:
     """ Memory-mapped reader for a single .safetensors file."""
 
     def __init__(self, filepath: str):
+        """ Memory-map `filepath` and parse and validate the safetensors JSON header."""
         self.filepath = os.path.abspath(filepath)
         self.file_size = os.path.getsize(self.filepath)
         if self.file_size < 8:
@@ -73,10 +74,11 @@ class SafetensorsFile:
                 raise ValueError(f"Tensor {name} offsets [{start}, {end}] exceed file bounds.")
 
     def tensor_names(self) -> List[str]:
+        """ Return the list of tensor names stored in the safetensors header."""
         return [k for k in self.header.keys() if k != "__metadata__"]
 
     def get_tensor(self, name: str) -> np.ndarray:
-        """Return memory-mapped zero-copy numpy array for tensor `name`."""
+        """ Return memory-mapped zero-copy numpy array for tensor `name`."""
         if name not in self.header or name == "__metadata__":
             raise KeyError(f"Tensor {name} not found in {self.filepath}")
 
@@ -112,6 +114,7 @@ class SafetensorsFile:
         return arr.reshape(shape)
 
     def close(self):
+        """ Close the memory mapping and underlying file descriptor."""
         if hasattr(self, "_mmap") and self._mmap is not None:
             try:
                 self._mmap.close()
@@ -127,15 +130,16 @@ class SafetensorsFile:
             self._f = None
 
     def __del__(self):
+        """ Destructor closing open mmap and file handles."""
         self.close()
 
 
 def save_safetensors(
-    tensors: Dict[str, np.ndarray],
-    filepath: str,
-    metadata: Optional[Dict[str, str]] = None,
-):
-    """Serialize a dictionary of numpy arrays to a standard .safetensors file."""
+        tensors: Dict[str, np.ndarray],
+        filepath: str,
+        metadata: Optional[Dict[str, str]] = None,
+    ):
+    """ Serialize a dictionary of numpy arrays to a standard .safetensors file."""
     header: Dict[str, Any] = {}
     if metadata:
         header["__metadata__"] = metadata
@@ -176,7 +180,7 @@ def save_safetensors(
 
 
 def load_safetensors_dir(dir_path: str) -> Dict[str, np.ndarray]:
-    """Load all tensors from a directory containing `model.safetensors` or sharded files."""
+    """ Load all tensors from a directory containing `model.safetensors` or sharded files."""
     dir_path = os.path.abspath(dir_path)
     single_file = os.path.join(dir_path, "model.safetensors")
 

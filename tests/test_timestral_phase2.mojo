@@ -62,7 +62,7 @@ def test_reversible_asinh() raises:
 
 
 def test_causal_patch_stats() raises:
-    """Test causal running Welford statistics computation along patches."""
+    """ Test causal running Welford statistics computation along patches."""
     print("  Testing causal patch statistics...")
     var ps = 32
     var t_len = 64  # exactly 2 patches
@@ -139,7 +139,7 @@ def test_patchify_and_embed_pipeline() raises:
     """ Test end-to-end patchification, missingness encoding, and ResidualBlock projection."""
     print("  Testing end-to-end patchify_and_embed pipeline...")
     var path = "/tmp/timestral_synthetic.gguf"
-    var cmd = _cstr_alloc("/home/tasahi/miniconda/envs/moj/bin/python tools/convert_timestral_to_gguf.py --synthetic --out " + path + " > /dev/null 2>&1")
+    var cmd = _cstr_alloc("python tools/convert_timestral_to_gguf.py --synthetic --out " + path + " > /dev/null 2>&1")
     _ = external_call["system", Int32](cmd)
 
     var ctx = gguf_load_from_file(path, use_mmap=True)

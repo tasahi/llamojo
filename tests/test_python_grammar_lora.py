@@ -1,3 +1,5 @@
+""" Unit tests for llamojo GBNF grammar constraints and LoRA adapter Python bindings."""
+
 import os
 import unittest
 from llamojo import Llama, LlamaGrammar
@@ -6,6 +8,7 @@ MODEL_PATH = "data/SmolLM2-135M-Instruct-Q4_K_M.gguf"
 
 
 class TestLlamojoGrammarAndLora(unittest.TestCase):
+    """ Test suite for `LlamaGrammar` and `Llama.apply_lora` bindings."""
     @classmethod
     def setUpClass(cls):
         if not os.path.exists(MODEL_PATH):

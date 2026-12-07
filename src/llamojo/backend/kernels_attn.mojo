@@ -20,7 +20,7 @@ comptime FloatPtr = Pointer[Float32, MutUntrackedOrigin]
 
 @always_inline
 def dot_vectors(a: FloatPtr, b: FloatPtr, n: Int) -> Float32:
-    """Compute dot product of two Float32 vectors of length `n` with 4x unrolling."""
+    """ Compute dot product of two Float32 vectors of length `n` with 4x unrolling."""
     var acc0 = SIMD[DType.float32, 8](0.0)
     var acc1 = SIMD[DType.float32, 8](0.0)
     var acc2 = SIMD[DType.float32, 8](0.0)
@@ -43,7 +43,7 @@ def dot_vectors(a: FloatPtr, b: FloatPtr, n: Int) -> Float32:
 
 @always_inline
 def axpy_vector(y: FloatPtr, x: FloatPtr, a: Float32, n: Int):
-    """Compute y[i] += a * x[i] for vectors of length `n` with 4x unrolling."""
+    """ Compute y[i] += a * x[i] for vectors of length `n` with 4x unrolling."""
     var av = SIMD[DType.float32, 8](a)
     var i = 0
     while i + 32 <= n:

@@ -1,4 +1,4 @@
-"""Phase 2 tests: llamojo context / KV / batch buffer view exporters."""
+""" Phase 2 tests: llamojo context / KV / batch buffer view exporters."""
 
 from std.testing import assert_true, assert_equal
 from std.memory.alloc import unsafe_alloc

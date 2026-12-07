@@ -1,4 +1,5 @@
-""" Phase 3 Unit Tests: Timestral Transformer Model Architecture, Dual-Axis Attention, and Quantile Head.\n
+""" Phase 3 Unit Tests: Timestral Transformer Model Architecture, Dual-Axis Attention, and Quantile Head.
+
 Verifies:
 1. Partial RoPE kernel execution (`apply_rope_partial`).
 2. Multi-head time attention (`forward_time_attention`) with DHF causal mask & sdpa_sigmoid gating.
@@ -138,7 +139,7 @@ def test_end_to_end_forward() raises:
     # 1. Generate miniature synthetic GGUF model if not present
     var synthetic_path = "/tmp/timestral_phase3_test.gguf"
     var py_cmd = _cstr_alloc(
-        "/home/tasahi/miniconda/envs/moj/bin/python tools/convert_timestral_to_gguf.py"
+        "python tools/convert_timestral_to_gguf.py"
         + " --synthetic --out " + synthetic_path
     )
     _ = external_call["system", Int32](py_cmd)
