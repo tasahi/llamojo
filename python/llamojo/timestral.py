@@ -14,6 +14,7 @@ import os
 from typing import Optional, Union
 
 from ._lib import get_lib
+from .lqm import BaseQuantitativeForecaster, lqm_registry
 
 try:
     import numpy as np
@@ -125,7 +126,7 @@ class Forecast:
         return out
 
 
-class Timestral:
+class Timestral(BaseQuantitativeForecaster):
     """ High-level Python wrapper for the llamojo Timestral time-series foundation model."""
 
     def __init__(self, model_path: Union[str, os.PathLike], max_rows: int = 16, max_patches: int = 128):
@@ -319,3 +320,6 @@ class Timestral:
         if ret != 0:
             raise RuntimeError("Imputation failed in llamojo C API")
         return data.reshape(orig_shape)
+
+
+lqm_registry.register("timestral", Timestral)

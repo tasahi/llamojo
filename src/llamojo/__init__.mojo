@@ -410,3 +410,8 @@ from .gemma4_audio import (
     gemma4_audio_transcribe_pcm,
     gemma4_audio_transcribe_wav,
 )
+from .lqm import (
+    LQMArchitectureInfo,
+    list_lqm_architectures,
+    is_lqm_architecture,
+)

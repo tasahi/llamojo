@@ -35,6 +35,14 @@ TESTS=(
     "tests/test_gemma4_audio_phase4.mojo"
     "tests/test_gemma4_audio_phase5.mojo"
     "tests/test_gemma4_audio_phase6.mojo"
+    "tests/test_timestral_phase1.mojo"
+    "tests/test_timestral_phase2.mojo"
+    "tests/test_timestral_phase3.mojo"
+    "tests/test_timestral_phase4.mojo"
+    "tests/test_timestral_phase5.mojo"
+    "tests/test_timestral_quant.mojo"
+    "tests/test_timestral_categorical.mojo"
+    "tests/test_timestral_parallel.mojo"
 )
 
 echo "============================================================"
@@ -66,7 +74,7 @@ fi
 if command -v python >/dev/null 2>&1; then
     echo ""
     echo ">>> Running Python Zero-Copy Views, Hugging Face Compat & Safetensors Interop Test Suites..."
-    PYTHONPATH=python python -m unittest tests.test_python_views tests.test_python_hf_compat tests.test_safetensors_interop -v
+    PYTHONPATH=python python -m unittest tests.test_python_views tests.test_python_hf_compat tests.test_safetensors_interop tests.test_lqm_registry -v
 fi
 
 echo ""

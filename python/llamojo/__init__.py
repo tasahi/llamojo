@@ -22,6 +22,7 @@ from .hf_compat import (
 from .whisper import Whisper, WhisperSegmentResult
 from .gemma4_audio import Gemma4AudioTranscriber
 from .timestral import Timestral, Forecast
+from .lqm import BaseQuantitativeForecaster, LQMRegistry, lqm_registry, load_lqm
 from ._views import TensorView
 from .safetensors import SafetensorsFile, load_safetensors_dir, save_safetensors
 from .convert import convert_safetensors_to_gguf
@@ -37,6 +38,10 @@ __all__ = [
     "Gemma4AudioTranscriber",
     "Timestral",
     "Forecast",
+    "BaseQuantitativeForecaster",
+    "LQMRegistry",
+    "lqm_registry",
+    "load_lqm",
     "TensorView",
     "SafetensorsFile",
     "load_safetensors_dir",
