@@ -64,7 +64,7 @@ This plan outlines the phased implementation of **Google TimesFM 2.5 (200M)** (`
   - `tests/test_timesfm_phase3.mojo`.
 - **Verification**: Single-pass forward execution produces finite point + quantile outputs.
 
-### Phase 4: Forecaster API, 128-Step Rollout & Imputation [PENDING]
+### Phase 4: Forecaster API, 128-Step Rollout & Imputation [COMPLETED]
 - **Deliverables**:
   - `src/llamojo/timesfm/forecast.mojo`: `TimesFMForecaster`, `TimesFMForecastResult`, autoregressive 128-step patch rollout for `prediction_length > 128`, and causal `NaN` imputation.
   - `tests/test_timesfm_phase4.mojo`.

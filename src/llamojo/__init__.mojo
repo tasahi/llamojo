@@ -437,4 +437,6 @@ from .timesfm import (
     forward_timesfm_block,
     forward_timesfm_head,
     forward_timesfm,
+    TimesFMForecastResult,
+    TimesFMForecaster,
 )

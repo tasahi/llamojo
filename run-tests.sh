@@ -46,6 +46,7 @@ TESTS=(
     "tests/test_timesfm_phase1.mojo"
     "tests/test_timesfm_phase2.mojo"
     "tests/test_timesfm_phase3.mojo"
+    "tests/test_timesfm_phase4.mojo"
 )
 
 echo "============================================================"

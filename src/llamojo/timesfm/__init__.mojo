@@ -27,3 +27,7 @@ from .model import (
     forward_timesfm_head,
     forward_timesfm,
 )
+from .forecast import (
+    TimesFMForecastResult,
+    TimesFMForecaster,
+)
