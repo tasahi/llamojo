@@ -79,6 +79,15 @@ This plan outlines the phased implementation of **Google TimesFM 2.5 (200M)** (`
 
 ---
 
-## 5. Known Differences vs. Timestral
+## 5. Post-Phase Gap Remedies
+- **Gap 1 — Real `TimesFM-2.5-200M` (`Q8_0`) Conversion & Parity [COMPLETED]**: Converted `google/timesfm-2.5-200m-pytorch` (232 tensors) to `models/timesfm_2.5_200m_q8_0.gguf`, aligned RoPE-before-QK-Norm and `SiLU` FFN activation, and verified `MAE=0.4507`, `RMSE=0.5563`, `sMAPE=0.0105`, `MASE=0.1252`.
+- **Gap 2 — 1024-Step Continuous Quantile Head [COMPLETED]**: Wired `head_quantiles` into `TimesFMForecaster.forecast(..., use_continuous_quantile_head=True)` centering quantile spreads onto `result.point(b, h)`.
+- **Gap 3 — CPU Multithreading [COMPLETED]**: Added `n_workers = num_performance_cores()` and `max.algorithm.parallelize` in `src/llamojo/timesfm/model.mojo`.
+- **Gap 4 — Optional Exogenous Covariate Wrapper [PENDING]**: Ridge/XReg residual wrapper for `past_covariates` / `known_covariates`.
+- **Gap 5 — Full `./run-tests.sh` Regression Pass [PENDING]**: Run `./run-tests.sh` end-to-end after all TimesFM changes.
+
+---
+
+## 6. Known Differences vs. Timestral
 - **Univariate Backbone**: TimesFM 2.5 is univariate at the transformer level; exogenous covariates can be layered via an optional regression/XReg wrapper in a follow-up phase.
 - **CPU Footprint**: At 200M parameters (~800 MB in `F32`), `--precision q8_0` (~215 MB) is recommended for CPU deployment.
