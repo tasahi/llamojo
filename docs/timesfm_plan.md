@@ -58,7 +58,7 @@ This plan outlines the phased implementation of **Google TimesFM 2.5 (200M)** (`
   - `tests/test_timesfm_phase2.mojo`.
 - **Verification**: Exact normalization/denormalization round-trip and tokenizer projection parity.
 
-### Phase 3: 20-Layer Decoder Backbone & Output Heads [PENDING]
+### Phase 3: 20-Layer Decoder Backbone & Output Heads [COMPLETED]
 - **Deliverables**:
   - `src/llamojo/timesfm/model.mojo`: `TimesFMState`, causal multi-head attention with QK-Norm, RoPE, and `per_dim_scale`, FFN (`ff0`/`ff1`), `output_projection_point`, and `output_projection_quantiles`.
   - `tests/test_timesfm_phase3.mojo`.

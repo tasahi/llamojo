@@ -19,3 +19,11 @@ from .patch import (
     forward_timesfm_tokenizer,
     timesfm_patchify_and_embed,
 )
+from .model import (
+    TimesFMState,
+    forward_timesfm_attention,
+    forward_timesfm_ffn,
+    forward_timesfm_block,
+    forward_timesfm_head,
+    forward_timesfm,
+)
