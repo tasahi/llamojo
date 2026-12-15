@@ -14,6 +14,7 @@ if _PYTHON_DIR not in sys.path:
 from llamojo import (
     BaseQuantitativeForecaster,
     LQMRegistry,
+    TimesFM,
     Timestral,
     load_lqm,
     lqm_registry,
@@ -55,10 +56,15 @@ class TestLQMRegistry(unittest.TestCase):
     """ Verify pluggable LQM registration, lookup, and dispatch."""
 
     def test_timestral_preregistered(self) -> None:
-        """ Verify `timestral` is pre-registered and subclasses `BaseQuantitativeForecaster`."""
+        """ Verify `timestral` and `timesfm` are pre-registered and subclass `BaseQuantitativeForecaster`."""
         self.assertTrue(issubclass(Timestral, BaseQuantitativeForecaster))
         self.assertIn("timestral", lqm_registry.list_architectures())
         self.assertIs(lqm_registry.get("timestral"), Timestral)
+
+        self.assertTrue(issubclass(TimesFM, BaseQuantitativeForecaster))
+        self.assertIn("timesfm", lqm_registry.list_architectures())
+        self.assertIs(lqm_registry.get("timesfm"), TimesFM)
+        self.assertIs(lqm_registry.get("timesfm-2.5"), TimesFM)
 
     def test_custom_lqm_registration_and_dispatch(self) -> None:
         """ Verify custom LQM registration, alias resolution, and unknown-arch errors."""

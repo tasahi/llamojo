@@ -39,6 +39,15 @@ def list_lqm_architectures() -> List[LQMArchitectureInfo]:
             supports_imputation=True,
         )
     )
+    archs.append(
+        LQMArchitectureInfo(
+            name="timesfm",
+            description="Google TimesFM 2.5 decoder-only time-series foundation model",
+            supports_covariates=False,
+            supports_quantiles=True,
+            supports_imputation=True,
+        )
+    )
     return archs^
 
 

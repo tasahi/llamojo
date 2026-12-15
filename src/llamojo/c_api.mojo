@@ -15,6 +15,8 @@ from std.memory.alloc import unsafe_alloc
 from llamojo import (
     llama_token,
     llama_pos,
+    TimesFMForecaster,
+    TimesFMForecastResult,
     llama_seq_id,
     llama_backend_init as _backend_init,
     llama_backend_free as _backend_free,
@@ -1072,3 +1074,106 @@ def gemma4_audio_transcribe_wav(
     except:
         return -2
 
+
+# ─── TimesFM 2.5 (`timesfm`) C-ABI Exports ───────────────────────────────────
+
+comptime timesfm_forecaster_p = Pointer[TimesFMForecaster, MutUntrackedOrigin]
+comptime timesfm_forecast_p = Pointer[TimesFMForecastResult, MutUntrackedOrigin]
+
+@export
+def llamojo_timesfm_load(path_cstr: BytePtr, max_patches: Int32 = 128) abi("c") -> timesfm_forecaster_p:
+    """ Load a TimesFM 2.5 GGUF model from disk and return an opaque handle."""
+    if Int(path_cstr) == 0:
+        return null_ptr[TimesFMForecaster]()
+    var path = _cstr_to_string(path_cstr)
+    try:
+        var forecaster = TimesFMForecaster.from_gguf(path, max_patches=Int(max_patches))
+        var handle = unsafe_alloc[TimesFMForecaster](1)
+        handle.unsafe_write(forecaster^)
+        return handle
+    except:
+        return null_ptr[TimesFMForecaster]()
+
+@export
+def llamojo_timesfm_free(forecaster: timesfm_forecaster_p) abi("c"):
+    """ Free a TimesFM model handle."""
+    if Int(forecaster) != 0:
+        forecaster[].free()
+        forecaster.unsafe_deinit_pointee()
+        forecaster.unsafe_free()
+
+@export
+def llamojo_timesfm_forecast(
+        forecaster: timesfm_forecaster_p,
+        context: FloatPtr,
+        t_context: Int32,
+        prediction_length: Int32,
+        batch_size: Int32 = 1,
+    ) abi("c") -> timesfm_forecast_p:
+    """ Execute TimesFM forecast and return a `TimesFMForecastResult` handle."""
+    if Int(forecaster) == 0 or Int(context) == 0:
+        return null_ptr[TimesFMForecastResult]()
+    try:
+        var res = forecaster[].forecast(
+            context=context,
+            t_context=Int(t_context),
+            prediction_length=Int(prediction_length),
+            batch_size=Int(batch_size),
+        )
+        var handle = unsafe_alloc[TimesFMForecastResult](1)
+        handle.unsafe_write(res^)
+        return handle
+    except:
+        return null_ptr[TimesFMForecastResult]()
+
+@export
+def llamojo_timesfm_forecast_free(forecast: timesfm_forecast_p) abi("c"):
+    """ Free a `TimesFMForecastResult` handle."""
+    if Int(forecast) != 0:
+        forecast[].free()
+        forecast.unsafe_deinit_pointee()
+        forecast.unsafe_free()
+
+@export
+def llamojo_timesfm_forecast_get_data(forecast: timesfm_forecast_p) abi("c") -> FloatPtr:
+    """ Return pointer to contiguous `(batch_size, horizon, n_channels)` float32 tensor."""
+    if Int(forecast) == 0:
+        return null_ptr[Float32]()
+    return forecast[].data
+
+@export
+def llamojo_timesfm_forecast_n_channels(forecast: timesfm_forecast_p) abi("c") -> Int32:
+    """ Return number of output channels (`1 + num_quantiles`)."""
+    if Int(forecast) == 0:
+        return 0
+    return Int32(forecast[].n_channels)
+
+@export
+def llamojo_timesfm_forecast_point(forecast: timesfm_forecast_p, b: Int32, h: Int32) abi("c") -> Float32:
+    """ Return point forecast at `(b, h)`."""
+    if Int(forecast) == 0:
+        return 0.0
+    return forecast[].point(Int(b), Int(h))
+
+@export
+def llamojo_timesfm_forecast_quantile(forecast: timesfm_forecast_p, b: Int32, h: Int32, q: Float32) abi("c") -> Float32:
+    """ Return or interpolate quantile level `q` at `(b, h)`."""
+    if Int(forecast) == 0:
+        return 0.0
+    return forecast[].quantile(Int(b), Int(h), q)
+
+@export
+def llamojo_timesfm_impute(
+        forecaster: timesfm_forecaster_p,
+        data: FloatPtr,
+        t_total: Int32,
+        batch_size: Int32 = 1,
+    ) abi("c") -> Int32:
+    """ In-place causal imputation of `NaN` gaps. Returns `0` on success, `-1` on failure."""
+    if Int(forecaster) == 0 or Int(data) == 0:
+        return -1
+    try:
+        forecaster[].impute(data, t_total=Int(t_total), batch_size=Int(batch_size))
+        return 0
+    except:
+        return -1

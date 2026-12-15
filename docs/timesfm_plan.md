@@ -70,7 +70,7 @@ This plan outlines the phased implementation of **Google TimesFM 2.5 (200M)** (`
   - `tests/test_timesfm_phase4.mojo`.
 - **Verification**: Multi-chunk rollout continuity and `NaN` gap imputation pass.
 
-### Phase 5: C-ABI, Python `TimesFM` Wrapper & Parity Tests [PENDING]
+### Phase 5: C-ABI, Python `TimesFM` Wrapper & Parity Tests [COMPLETED]
 - **Deliverables**:
   - Export `llamojo_timesfm_*` C-ABI functions in `src/llamojo/c_api.mojo`.
   - Add `python/llamojo/timesfm.py` (`TimesFM(BaseQuantitativeForecaster)`), register `"timesfm"` in `lqm_registry` and `src/llamojo/lqm.mojo`.
