@@ -137,8 +137,8 @@ struct TimestralForecaster(Movable):
         """ Release pre-allocated `TimestralState` scratchpad buffers."""
         self.state.free()
 
-    def forecast_batch(mut self, mut batch: TimeSeriesBatch) raises -> ForecastResult:
-        """ Run forecast on a prepared `TimeSeriesBatch` container."""
+    def _forecast_batch_single_pass(mut self, mut batch: TimeSeriesBatch) raises -> ForecastResult:
+        """ Run single-pass forecast on a prepared `TimeSeriesBatch` container."""
         var ps = self.config.patch_size
         var t_context = batch.t_context
         var t_horizon = batch.t_horizon
@@ -198,6 +198,122 @@ struct TimestralForecaster(Movable):
 
         full_patch_preds.unsafe_free()
         res.free()
+        return result^
+
+    def forecast_batch(mut self, mut batch: TimeSeriesBatch) raises -> ForecastResult:
+        """ Run forecast on a prepared `TimeSeriesBatch`, using autoregressive patch rollout for `t_horizon > patch_size`."""
+        var ps = self.config.patch_size
+        var t_context = batch.t_context
+        var t_horizon = batch.t_horizon
+        if t_horizon <= ps:
+            return self._forecast_batch_single_pass(batch)
+
+        var bs = batch.batch_size
+        var n_targets = batch.n_targets
+        var n_past = batch.n_past_cov
+        var n_known = batch.n_known_cov
+        var n_q = self.config.num_quantiles()
+        var total_cap = t_context + t_horizon
+
+        var result = ForecastResult(
+            batch_size=bs,
+            n_targets=n_targets,
+            horizon=t_horizon,
+            config=self.config,
+        )
+
+        # Rolling target buffer of shape (bs, n_targets, t_context + t_horizon)
+        var roll_ctx = unsafe_alloc[Float32](bs * n_targets * total_cap)
+        for b in range(bs):
+            for v in range(n_targets):
+                var dst_base = (b * n_targets + v) * total_cap
+                var src_base = (b * n_targets + v) * t_context
+                for t in range(t_context):
+                    roll_ctx[unsafe_offset=dst_base + t] = batch.context_ptr[unsafe_offset=src_base + t]
+
+        # Rolling past-covariate buffer (padded with NaN for rolled-out future steps)
+        var roll_past = null_ptr[Float32]()
+        if n_past > 0:
+            roll_past = unsafe_alloc[Float32](bs * n_past * total_cap)
+            var nan_val = nan[DType.float32]()
+            for b in range(bs):
+                for v in range(n_past):
+                    var dst_base = (b * n_past + v) * total_cap
+                    var src_base = (b * n_past + v) * t_context
+                    for t in range(t_context):
+                        roll_past[unsafe_offset=dst_base + t] = batch.past_cov_ptr[unsafe_offset=src_base + t]
+                    for t in range(t_context, total_cap):
+                        roll_past[unsafe_offset=dst_base + t] = nan_val
+
+        var offset = 0
+        while offset < t_horizon:
+            var cur_t_ctx = t_context + offset
+            var step_h = min(ps, t_horizon - offset)
+
+            # Pack contiguous chunk slices
+            var sub_ctx = unsafe_alloc[Float32](bs * n_targets * cur_t_ctx)
+            for b in range(bs):
+                for v in range(n_targets):
+                    var src_base = (b * n_targets + v) * total_cap
+                    var dst_base = (b * n_targets + v) * cur_t_ctx
+                    for t in range(cur_t_ctx):
+                        sub_ctx[unsafe_offset=dst_base + t] = roll_ctx[unsafe_offset=src_base + t]
+
+            var sub_past = null_ptr[Float32]()
+            if n_past > 0:
+                sub_past = unsafe_alloc[Float32](bs * n_past * cur_t_ctx)
+                for b in range(bs):
+                    for v in range(n_past):
+                        var src_base = (b * n_past + v) * total_cap
+                        var dst_base = (b * n_past + v) * cur_t_ctx
+                        for t in range(cur_t_ctx):
+                            sub_past[unsafe_offset=dst_base + t] = roll_past[unsafe_offset=src_base + t]
+
+            var sub_known = null_ptr[Float32]()
+            if n_known > 0:
+                var sub_known_len = cur_t_ctx + step_h
+                sub_known = unsafe_alloc[Float32](bs * n_known * sub_known_len)
+                for b in range(bs):
+                    for v in range(n_known):
+                        var src_base = (b * n_known + v) * total_cap
+                        var dst_base = (b * n_known + v) * sub_known_len
+                        for t in range(sub_known_len):
+                            sub_known[unsafe_offset=dst_base + t] = batch.known_cov_ptr[unsafe_offset=src_base + t]
+
+            var sub_batch = TimeSeriesBatch.wrap(
+                batch_size=bs,
+                n_targets=n_targets,
+                t_context=cur_t_ctx,
+                t_horizon=step_h,
+                context_ptr=sub_ctx,
+                past_cov_ptr=sub_past,
+                n_past_cov=n_past,
+                known_cov_ptr=sub_known,
+                n_known_cov=n_known,
+            )
+            var sub_res = self._forecast_batch_single_pass(sub_batch)
+
+            for b in range(bs):
+                for v in range(n_targets):
+                    var roll_base = (b * n_targets + v) * total_cap
+                    for h in range(step_h):
+                        for q in range(n_q):
+                            result.set(b, v, offset + h, q, sub_res.get(b, v, h, q))
+                        if offset + step_h < t_horizon:
+                            roll_ctx[unsafe_offset=roll_base + cur_t_ctx + h] = sub_res.median(b, v, h)
+
+            sub_res.free()
+            sub_ctx.unsafe_free()
+            if Int(sub_past) != 0:
+                sub_past.unsafe_free()
+            if Int(sub_known) != 0:
+                sub_known.unsafe_free()
+
+            offset += step_h
+
+        roll_ctx.unsafe_free()
+        if Int(roll_past) != 0:
+            roll_past.unsafe_free()
         return result^
 
     def forecast(

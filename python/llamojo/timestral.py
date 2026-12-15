@@ -106,7 +106,7 @@ class Forecast:
         for dim in self.shape:
             total_size *= dim
         arr = np.ctypeslib.as_array(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_float)), shape=(total_size,))
-        return arr.reshape(self.shape)
+        return arr.reshape(self.shape).copy()
 
     @property
     def median(self):
@@ -139,11 +139,15 @@ class Timestral(BaseQuantitativeForecaster):
         if not self._handle:
             raise RuntimeError(f"Failed to load Timestral model from {model_path}")
 
-    def __del__(self):
+    def close(self) -> None:
         """ Free the native Timestral model handle."""
         if hasattr(self, "_handle") and self._handle:
             self._lib.llamojo_timestral_free(self._handle)
             self._handle = None
+
+    def __del__(self):
+        """ Free the native Timestral model handle on garbage collection."""
+        self.close()
 
     def _setup_c_signatures(self):
         """ Configure ctypes argument and return types for Timestral C-ABI functions."""
@@ -197,7 +201,8 @@ class Timestral(BaseQuantitativeForecaster):
             categorical_known_covariates: Optional[np.ndarray] = None,
             smooth: float = 1.0,
         ) -> Forecast:
-        """ Run probabilistic zero-shot forecast on context array.\n
+        """ Run probabilistic zero-shot forecast on context array.
+
         Supports continuous targets, numeric past/known covariates, and automatic
         smoothed target encoding for categorical covariates.
         """

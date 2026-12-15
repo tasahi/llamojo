@@ -2,8 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import unittest
 from typing import Any, Optional
+
+_PYTHON_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "python"))
+if _PYTHON_DIR not in sys.path:
+    sys.path.insert(0, _PYTHON_DIR)
 
 from llamojo import (
     BaseQuantitativeForecaster,

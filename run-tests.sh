@@ -74,7 +74,7 @@ fi
 if command -v python >/dev/null 2>&1; then
     echo ""
     echo ">>> Running Python Zero-Copy Views, Hugging Face Compat & Safetensors Interop Test Suites..."
-    PYTHONPATH=python python -m unittest tests.test_python_views tests.test_python_hf_compat tests.test_safetensors_interop tests.test_lqm_registry -v
+    PYTHONPATH=python python -m unittest tests.test_python_views tests.test_python_hf_compat tests.test_safetensors_interop tests.test_lqm_registry tests.test_timestral_forecast -v
 fi
 
 echo ""

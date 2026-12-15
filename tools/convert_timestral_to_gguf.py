@@ -278,32 +278,84 @@ def create_synthetic_model(
     )
 
 
+def _download_hf_file(repo_id: str, filename: str, dest_dir: Path) -> Path:
+    """ Download a file from Hugging Face Hub using `huggingface_hub` or `urllib`."""
+    try:
+        from huggingface_hub import hf_hub_download
+
+        return Path(hf_hub_download(repo_id=repo_id, filename=filename))
+    except ImportError:
+        import urllib.request
+
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        out_file = dest_dir / filename
+        url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+        req = urllib.request.Request(url, headers={"User-Agent": "llamojo-converter/1.0"})
+        token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        with urllib.request.urlopen(req, timeout=120) as resp, open(out_file, "wb") as f:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+        return out_file
+
+
+def _load_safetensors_dict(weights_file: Path) -> Dict[str, np.ndarray]:
+    """ Load all tensors from a `.safetensors` file using `safetensors` or `llamojo.safetensors`."""
+    tensors: Dict[str, np.ndarray] = {}
+    try:
+        from safetensors import safe_open
+
+        with safe_open(weights_file, framework="numpy") as f:
+            for k in f.keys():
+                tensors[k] = f.get_tensor(k)
+        return tensors
+    except ImportError:
+        repo_python = str(Path(__file__).resolve().parent.parent / "python")
+        if repo_python not in sys.path:
+            sys.path.insert(0, repo_python)
+        from llamojo.safetensors import SafetensorsFile
+
+        sf = SafetensorsFile(str(weights_file))
+        try:
+            for k in sf.tensor_names():
+                tensors[k] = sf.get_tensor(k)
+        finally:
+            sf.close()
+        return tensors
+
+
 def convert_hf_model(
         model_source: str,
         output_path: str,
         out_type: str = "f32",
     ):
     """ Convert Hugging Face Timestral repository or directory to GGUF."""
-    from huggingface_hub import hf_hub_download
-    from safetensors import safe_open
+    import tempfile
 
     source_path = Path(model_source)
-    if source_path.is_dir() and (source_path / "config.json").exists():
-        config_file = source_path / "config.json"
-        weights_file = source_path / "model.safetensors"
-    else:
-        print(f"Fetching from Hugging Face Hub: {model_source}...")
-        config_file = Path(hf_hub_download(repo_id=model_source, filename="config.json"))
-        weights_file = Path(hf_hub_download(repo_id=model_source, filename="model.safetensors"))
+    tmp_dir: Optional[tempfile.TemporaryDirectory] = None
+    try:
+        if source_path.is_dir() and (source_path / "config.json").exists():
+            config_file = source_path / "config.json"
+            weights_file = source_path / "model.safetensors"
+        else:
+            print(f"Fetching from Hugging Face Hub: {model_source}...")
+            tmp_dir = tempfile.TemporaryDirectory()
+            dl_dir = Path(tmp_dir.name)
+            config_file = _download_hf_file(model_source, "config.json", dl_dir)
+            weights_file = _download_hf_file(model_source, "model.safetensors", dl_dir)
 
-    with open(config_file, "r") as f:
-        config = json.load(f)
+        with open(config_file, "r") as f:
+            config = json.load(f)
 
-    print(f"Reading weights from {weights_file}...")
-    tensors: Dict[str, np.ndarray] = {}
-    with safe_open(weights_file, framework="numpy") as f:
-        for k in f.keys():
-            arr = f.get_tensor(k)
+        print(f"Reading weights from {weights_file}...")
+        raw_tensors = _load_safetensors_dict(weights_file)
+        tensors: Dict[str, np.ndarray] = {}
+        for k, arr in raw_tensors.items():
             # Map canonical name
             if k in HF_TO_GGUF_NAME_MAP:
                 tensors[HF_TO_GGUF_NAME_MAP[k]] = arr
@@ -314,14 +366,18 @@ def convert_hf_model(
                 else:
                     print(f"Warning: unmapped tensor '{k}' (shape={arr.shape})")
 
-    model_name = Path(model_source).name or "timestral"
-    write_timestral_gguf(
-        output_path=output_path,
-        config=config,
-        tensors=tensors,
-        model_name=model_name,
-        out_type=out_type,
-    )
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        model_name = Path(model_source).name or "timestral"
+        write_timestral_gguf(
+            output_path=output_path,
+            config=config,
+            tensors=tensors,
+            model_name=model_name,
+            out_type=out_type,
+        )
+    finally:
+        if tmp_dir is not None:
+            tmp_dir.cleanup()
 
 
 def main():
