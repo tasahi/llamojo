@@ -215,6 +215,29 @@ class TestTimesFMForecast(unittest.TestCase):
         np.testing.assert_allclose(imputed[:20], series[:20], atol=1e-6)
         np.testing.assert_allclose(imputed[26:], series[26:], atol=1e-6)
 
+    def test_xreg_known_covariates_shift(self) -> None:
+        """ Verify XReg ridge wrapper captures exogenous known-future step shifts."""
+        t_hist, horizon = 96, 24
+        t = np.arange(t_hist + horizon, dtype=np.float32)
+        x = np.zeros(t_hist + horizon, dtype=np.float32)
+        # Historical pulses so ridge learns the +15.0 effect, plus a future pulse
+        x[24:36] = 1.0
+        x[60:72] = 1.0
+        x[t_hist:] = 1.0
+        series = 20.0 + 0.05 * t + 15.0 * x
+        context, y_true = series[:t_hist], series[t_hist:]
+
+        with load_lqm(self._model_path) as model:
+            fc_uni = model.forecast(context, prediction_length=horizon).point.reshape(-1)
+            fc_cov_obj = model.forecast(context, prediction_length=horizon, known_covariates=x)
+            fc_cov = fc_cov_obj.point.reshape(-1)
+            fc_q50 = fc_cov_obj.quantile(0.5).reshape(-1)
+
+        mae_uni = float(np.mean(np.abs(y_true - fc_uni)))
+        mae_cov = float(np.mean(np.abs(y_true - fc_cov)))
+        self.assertLess(mae_cov, mae_uni)
+        self.assertTrue(np.all(np.isfinite(fc_q50)))
+
 
 if __name__ == "__main__":
     unittest.main()

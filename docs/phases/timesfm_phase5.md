@@ -27,3 +27,10 @@ with load_lqm("models/timesfm_2.5_200m_q8_0.gguf") as model:
 - Rolling-origin backtest (`t_hist=128`, `horizon=48`, trend + 24-step seasonal series):
   - `MAE=0.4507`, `RMSE=0.5563`, `sMAPE=0.0105` (1.05%), `MASE=0.1252`
   - Plot generated at [`build/timesfm_forecast_plot.svg`](../../build/timesfm_forecast_plot.svg).
+
+## 3. Full Regression Suite (`./run-tests.sh`)
+
+- Executed `./run-tests.sh` end-to-end (exit code `0`, `All llamojo tests passed! ✓`):
+  - **Mojo suites**: all 33 Mojo test files (including `test_timesfm_phase1..4.mojo` and `test_timestral_*`) passed.
+  - **C-ABI suite**: `tests/test_c_abi.c` against `build/libllamojo.so` passed.
+  - **Python suites**: `Ran 25 tests in 4.703s` — `OK` (including `tests.test_timesfm_forecast`, `tests.test_timestral_forecast`, `tests.test_lqm_registry`).

@@ -15,14 +15,57 @@ except ImportError:
     np = None
 
 
+def _fit_predict_ridge(
+        x_hist: Any,
+        y_hist: Any,
+        x_fut: Any,
+        ridge_alpha: float = 1.0,
+    ) -> tuple[Any, Any]:
+    """ Fit standardized ridge regression on `(x_hist, y_hist)` and predict `(x_hist, x_fut)`."""
+    obs = np.isfinite(y_hist)
+    if int(np.sum(obs)) < 2:
+        return np.zeros_like(y_hist, dtype=np.float32), np.zeros(x_fut.shape[0], dtype=np.float32)
+
+    xh = np.where(np.isfinite(x_hist), x_hist, 0.0).astype(np.float64)
+    xf = np.where(np.isfinite(x_fut), x_fut, 0.0).astype(np.float64)
+    yh = y_hist[obs].astype(np.float64)
+    xh_obs = xh[obs]
+
+    y_mean = float(np.mean(yh))
+    y_c = yh - y_mean
+    x_mean = np.mean(xh_obs, axis=0)
+    x_std = np.std(xh_obs, axis=0)
+    x_std = np.where(x_std > 1e-6, x_std, 1.0)
+
+    x_obs_s = (xh_obs - x_mean) / x_std
+    k_dim = x_obs_s.shape[1]
+    gram = x_obs_s.T @ x_obs_s + float(ridge_alpha) * np.eye(k_dim, dtype=np.float64)
+    rhs = x_obs_s.T @ y_c
+    try:
+        w = np.linalg.solve(gram, rhs)
+    except np.linalg.LinAlgError:
+        w, _, _, _ = np.linalg.lstsq(gram, rhs, rcond=None)
+
+    y_hat_hist = y_mean + ((xh - x_mean) / x_std) @ w
+    y_hat_fut = y_mean + ((xf - x_mean) / x_std) @ w
+    return y_hat_hist.astype(np.float32), y_hat_fut.astype(np.float32)
+
+
 class TimesFMForecast:
     """ Forecast output container for TimesFM 2.5 (`(batch_size, horizon, n_channels)`)."""
 
-    def __init__(self, lib: ctypes.CDLL, handle: ctypes.c_void_p, shape: tuple[int, int, int]):
+    def __init__(
+            self,
+            lib: ctypes.CDLL,
+            handle: ctypes.c_void_p,
+            shape: tuple[int, int, int],
+            offset_add: Optional[Any] = None,
+        ):
         """ Wrap a native TimesFM forecast handle with its shape metadata."""
         self._lib = lib
         self._handle = handle
         self.shape = shape
+        self._offset_add = offset_add
 
     def close(self) -> None:
         """ Free the native TimesFM forecast handle."""
@@ -44,7 +87,10 @@ class TimesFMForecast:
         for dim in self.shape:
             total_size *= dim
         arr = np.ctypeslib.as_array(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_float)), shape=(total_size,))
-        return arr.reshape(self.shape).copy()
+        out = arr.reshape(self.shape).copy()
+        if self._offset_add is not None:
+            out = out + self._offset_add
+        return out
 
     @property
     def point(self) -> Any:
@@ -69,6 +115,8 @@ class TimesFMForecast:
                 out[bi, hi] = self._lib.llamojo_timesfm_forecast_quantile(
                     self._handle, bi, hi, ctypes.c_float(q)
                 )
+        if self._offset_add is not None:
+            out = out + self._offset_add[..., 0]
         return out
 
 
@@ -141,8 +189,9 @@ class TimesFM(BaseQuantitativeForecaster):
             prediction_length: int = 128,
             past_covariates: Optional[Any] = None,
             known_covariates: Optional[Any] = None,
+            ridge_alpha: float = 1.0,
         ) -> TimesFMForecast:
-        """ Run univariate zero-shot forecast on `context` with 128-step autoregressive rollout."""
+        """ Run zero-shot forecast on `context` with optional XReg ridge covariate adjustment."""
         if np is None:
             raise ImportError("numpy is required for TimesFM forecasting.")
 
@@ -153,6 +202,53 @@ class TimesFM(BaseQuantitativeForecaster):
             arr = arr.reshape(arr.shape[0], arr.shape[2])
 
         batch_size, t_context = arr.shape
+        cov_blocks: list[Any] = []
+
+        if known_covariates is not None:
+            kc = np.ascontiguousarray(known_covariates, dtype=np.float32)
+            if kc.ndim == 1:
+                kc = kc.reshape(1, 1, -1)
+            elif kc.ndim == 2:
+                kc = kc.reshape(1, kc.shape[0], kc.shape[1])
+            if kc.shape[0] == 1 and batch_size > 1:
+                kc = np.broadcast_to(kc, (batch_size, kc.shape[1], kc.shape[2]))
+            cov_blocks.append(kc[:, :, : t_context + prediction_length])
+
+        if past_covariates is not None:
+            pc = np.ascontiguousarray(past_covariates, dtype=np.float32)
+            if pc.ndim == 1:
+                pc = pc.reshape(1, 1, -1)
+            elif pc.ndim == 2:
+                pc = pc.reshape(1, pc.shape[0], pc.shape[1])
+            if pc.shape[0] == 1 and batch_size > 1:
+                pc = np.broadcast_to(pc, (batch_size, pc.shape[1], pc.shape[2]))
+            n_past = pc.shape[1]
+            pc_full = np.empty((batch_size, n_past, t_context + prediction_length), dtype=np.float32)
+            pc_full[:, :, :t_context] = pc[:, :, :t_context]
+            for p_idx in range(n_past):
+                pc_fut = self.forecast(
+                    pc[:, p_idx, :t_context],
+                    prediction_length=prediction_length,
+                    past_covariates=None,
+                    known_covariates=None,
+                ).point
+                pc_full[:, p_idx, t_context:] = pc_fut
+            cov_blocks.append(pc_full)
+
+        offset_add = None
+        if cov_blocks:
+            all_cov = np.concatenate(cov_blocks, axis=1)  # (B, K, T+H)
+            resid_arr = np.empty_like(arr)
+            cov_fut_arr = np.empty((batch_size, prediction_length), dtype=np.float32)
+            for b in range(batch_size):
+                x_hist = all_cov[b, :, :t_context].T
+                x_fut = all_cov[b, :, t_context : t_context + prediction_length].T
+                cov_h, cov_f = _fit_predict_ridge(x_hist, arr[b], x_fut, ridge_alpha=ridge_alpha)
+                resid_arr[b] = arr[b] - cov_h
+                cov_fut_arr[b] = cov_f
+            arr = np.ascontiguousarray(resid_arr, dtype=np.float32)
+            offset_add = cov_fut_arr[:, :, None]
+
         c_ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         f_handle = self._lib.llamojo_timesfm_forecast(
             self._handle,
@@ -165,7 +261,7 @@ class TimesFM(BaseQuantitativeForecaster):
             raise RuntimeError("TimesFM forecast failed in llamojo C API")
 
         n_ch = int(self._lib.llamojo_timesfm_forecast_n_channels(f_handle))
-        return TimesFMForecast(self._lib, f_handle, (batch_size, prediction_length, n_ch))
+        return TimesFMForecast(self._lib, f_handle, (batch_size, prediction_length, n_ch), offset_add=offset_add)
 
     def impute( self,
             context: Any,

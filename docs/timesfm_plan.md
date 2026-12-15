@@ -83,8 +83,8 @@ This plan outlines the phased implementation of **Google TimesFM 2.5 (200M)** (`
 - **Gap 1 — Real `TimesFM-2.5-200M` (`Q8_0`) Conversion & Parity [COMPLETED]**: Converted `google/timesfm-2.5-200m-pytorch` (232 tensors) to `models/timesfm_2.5_200m_q8_0.gguf`, aligned RoPE-before-QK-Norm and `SiLU` FFN activation, and verified `MAE=0.4507`, `RMSE=0.5563`, `sMAPE=0.0105`, `MASE=0.1252`.
 - **Gap 2 — 1024-Step Continuous Quantile Head [COMPLETED]**: Wired `head_quantiles` into `TimesFMForecaster.forecast(..., use_continuous_quantile_head=True)` centering quantile spreads onto `result.point(b, h)`.
 - **Gap 3 — CPU Multithreading [COMPLETED]**: Added `n_workers = num_performance_cores()` and `max.algorithm.parallelize` in `src/llamojo/timesfm/model.mojo`.
-- **Gap 4 — Optional Exogenous Covariate Wrapper [PENDING]**: Ridge/XReg residual wrapper for `past_covariates` / `known_covariates`.
-- **Gap 5 — Full `./run-tests.sh` Regression Pass [PENDING]**: Run `./run-tests.sh` end-to-end after all TimesFM changes.
+- **Gap 4 — Optional Exogenous Covariate Wrapper [COMPLETED]**: Added XReg standardized ridge residual wrapper in `python/llamojo/timesfm.py` supporting `known_covariates` and `past_covariates`.
+- **Gap 5 — Full `./run-tests.sh` Regression Pass [COMPLETED]**: Executed `./run-tests.sh` end-to-end (`All llamojo tests passed! ✓`, 33 Mojo test files, `test_c_abi.c`, and 25 Python unit tests `OK`).
 
 ---
 
