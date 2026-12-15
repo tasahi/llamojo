@@ -1,8 +1,10 @@
 """ TimesFM 2.5 Decoder Backbone, Attention, FFN & Output Heads (`src/llamojo/timesfm/model.mojo`)."""
 
+from max.algorithm import parallelize
 from std.math import exp, log, sqrt, cos, sin, pow
 from std.memory import unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
+from std.sys.info import num_performance_cores
 
 from ..types import null_ptr, ggml_type_size, ggml_block_size
 from ..backend.kernels_norm_rope import rms_norm, silu
@@ -73,6 +75,7 @@ struct TimesFMState(Movable):
     var max_patches: Int
     var hidden_size: Int
     var intermediate_size: Int
+    var n_workers: Int
     var qkv_buf: FloatPtr
     var q_all: FloatPtr
     var k_all: FloatPtr
@@ -89,6 +92,8 @@ struct TimesFMState(Movable):
         self.max_patches = max_patches
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
+        var perf_cores = num_performance_cores()
+        self.n_workers = perf_cores if perf_cores > 1 else 1
 
         self.qkv_buf = unsafe_alloc[Float32](3 * self.hidden_size)
         self.q_all = unsafe_alloc[Float32](max_patches * self.hidden_size)
@@ -168,11 +173,11 @@ def forward_timesfm_attention(
                 k_head[unsafe_offset=d] = state.qkv_buf[unsafe_offset=d_model + h * head_dim + d]
                 v_head[unsafe_offset=d] = state.qkv_buf[unsafe_offset=2 * d_model + h * head_dim + d]
 
-            rms_norm(q_head, q_head, lw.attn.q_norm_w, head_dim, config.rms_norm_eps)
-            rms_norm(k_head, k_head, lw.attn.k_norm_w, head_dim, config.rms_norm_eps)
-
             _apply_rope_head(q_head, head_dim, p, config.rope_theta)
             _apply_rope_head(k_head, head_dim, p, config.rope_theta)
+
+            rms_norm(q_head, q_head, lw.attn.q_norm_w, head_dim, config.rms_norm_eps)
+            rms_norm(k_head, k_head, lw.attn.k_norm_w, head_dim, config.rms_norm_eps)
 
             for d in range(head_dim):
                 var scale_w = lw.attn.per_dim_scale_w[unsafe_offset=d]
@@ -218,22 +223,41 @@ def forward_timesfm_ffn(
         config: TimesFMConfig,
         mut state: TimesFMState,
     ):
-    """ Evaluate TimesFM FFN block (`ff0` -> ReLU -> `ff1`) with pre/post RMSNorm."""
+    """ Evaluate TimesFM FFN block (`ff0` -> SiLU -> `ff1`) with pre/post RMSNorm."""
     var d_model = config.hidden_size
     var ff_dim = config.intermediate_size
+    var n_w = state.n_workers
 
     for p in range(tokens.n_patches):
         var tok_ptr = tokens.token_ptr(b, p)
         rms_norm(state.norm_x, tok_ptr, lw.pre_ff_norm_w, d_model, config.rms_norm_eps)
 
-        for r in range(ff_dim):
-            var rptr = _get_row_ptr(lw.ff0_w, lw.dtype_ff0, r, d_model)
-            var v = dot_quant_row(lw.dtype_ff0, rptr, state.norm_x, d_model)
-            state.ff_hidden[unsafe_offset=r] = v if v > 0.0 else 0.0
+        def ff0_worker(wid: Int) {imm}:
+            var chunk = (ff_dim + n_w - 1) // n_w
+            var r0 = wid * chunk
+            var r1 = min(r0 + chunk, ff_dim)
+            for r in range(r0, r1):
+                var rptr = _get_row_ptr(lw.ff0_w, lw.dtype_ff0, r, d_model)
+                var v = dot_quant_row(lw.dtype_ff0, rptr, state.norm_x, d_model)
+                state.ff_hidden[unsafe_offset=r] = silu(v)
 
-        for r in range(d_model):
-            var rptr = _get_row_ptr(lw.ff1_w, lw.dtype_ff1, r, ff_dim)
-            state.sub_out[unsafe_offset=r] = dot_quant_row(lw.dtype_ff1, rptr, state.ff_hidden, ff_dim)
+        if n_w > 1:
+            parallelize(ff0_worker, n_w, n_w)
+        else:
+            ff0_worker(0)
+
+        def ff1_worker(wid: Int) {imm}:
+            var chunk = (d_model + n_w - 1) // n_w
+            var r0 = wid * chunk
+            var r1 = min(r0 + chunk, d_model)
+            for r in range(r0, r1):
+                var rptr = _get_row_ptr(lw.ff1_w, lw.dtype_ff1, r, ff_dim)
+                state.sub_out[unsafe_offset=r] = dot_quant_row(lw.dtype_ff1, rptr, state.ff_hidden, ff_dim)
+
+        if n_w > 1:
+            parallelize(ff1_worker, n_w, n_w)
+        else:
+            ff1_worker(0)
 
         rms_norm(state.sub_out, state.sub_out, lw.post_ff_norm_w, d_model, config.rms_norm_eps)
         for d in range(d_model):

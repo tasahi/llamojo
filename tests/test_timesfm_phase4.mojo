@@ -42,14 +42,22 @@ def test_timesfm_single_and_multi_chunk_forecast() raises:
             assert_true(not isnan(q10) and not isnan(q90))
     f48.free()
 
-    # 2. Multi-chunk autoregressive rollout (200 > 128)
-    var f200 = forecaster.forecast(ctx, t_context=t_ctx, prediction_length=200, batch_size=bs)
+    # 2. Multi-chunk autoregressive rollout (200 > 128) with & without continuous quantile head
+    var f200 = forecaster.forecast(ctx, t_context=t_ctx, prediction_length=200, batch_size=bs, use_continuous_quantile_head=True)
+    var f200_pt = forecaster.forecast(ctx, t_context=t_ctx, prediction_length=200, batch_size=bs, use_continuous_quantile_head=False)
     assert_equal(f200.horizon, 200)
+    var diff_found = False
     for b in range(bs):
         for h in range(200):
             var p = f200.point(b, h)
+            var q10 = f200.quantile(b, h, 0.1)
             assert_true(not isnan(p) and not isinf(p))
+            assert_true(not isnan(q10) and not isinf(q10))
+            if q10 != f200_pt.quantile(b, h, 0.1):
+                diff_found = True
+    assert_true(diff_found)
     f200.free()
+    f200_pt.free()
 
     ctx.unsafe_free()
     forecaster.free()

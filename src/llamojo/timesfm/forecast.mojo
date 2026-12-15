@@ -114,11 +114,14 @@ struct TimesFMForecaster(Movable):
             t_context: Int,
             prediction_length: Int,
             batch_size: Int = 1,
+            use_continuous_quantile_head: Bool = True,
         ) raises -> TimesFMForecastResult:
         """ Run zero-shot forecast with automatic 128-step autoregressive patch rollout."""
         var horizon_step = self.config.horizon_length
+        var q_horizon = self.config.quantile_horizon_length
         var n_ch = self.config.output_channels()
         var pt_dim = horizon_step * n_ch
+        var q_dim = q_horizon * n_ch
         var result = TimesFMForecastResult(batch_size, prediction_length, self.config)
 
         var total_cap = t_context + prediction_length
@@ -130,6 +133,9 @@ struct TimesFMForecaster(Movable):
                 roll_ctx[unsafe_offset=dst_base + t] = context[unsafe_offset=src_base + t]
 
         var out_pt = unsafe_alloc[Float32](batch_size * pt_dim)
+        var out_q = null_ptr[Float32]()
+        if use_continuous_quantile_head and q_horizon > 0:
+            out_q = unsafe_alloc[Float32](batch_size * q_dim)
         var offset = 0
 
         while offset < prediction_length:
@@ -151,13 +157,14 @@ struct TimesFMForecaster(Movable):
                 self.state.free()
                 self.state = TimesFMState(self.config, max_patches=new_max)
 
+            var q_arg = out_q if offset == 0 else null_ptr[Float32]()
             forward_timesfm(
                 self.weights,
                 prep.tokens,
                 prep.patch_buf,
                 self.config,
                 out_pt,
-                null_ptr[Float32](),
+                q_arg,
                 self.state,
             )
 
@@ -176,6 +183,19 @@ struct TimesFMForecaster(Movable):
             prep.free()
             sub_ctx.unsafe_free()
             offset += step_h
+
+        if Int(out_q) != 0:
+            var q_apply_h = min(prediction_length, q_horizon)
+            var mid_ch = 1 + (len(self.config.quantiles) // 2)
+            for b in range(batch_size):
+                var q_base = b * q_dim
+                for h in range(q_apply_h):
+                    var pt_val = result.point(b, h)
+                    var q_mid = out_q[unsafe_offset=q_base + h * n_ch + mid_ch]
+                    for c in range(1, n_ch):
+                        var spread = out_q[unsafe_offset=q_base + h * n_ch + c] - q_mid
+                        result.set(b, h, c, pt_val + spread)
+            out_q.unsafe_free()
 
         out_pt.unsafe_free()
         roll_ctx.unsafe_free()

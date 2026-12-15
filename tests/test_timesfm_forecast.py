@@ -182,12 +182,19 @@ class TestTimesFMForecast(unittest.TestCase):
 
         plot_path = os.path.join(_REPO_ROOT, "build", "timesfm_forecast_plot.svg")
         model_label = "Synthetic Weights (untrained)" if self._is_synthetic else "TimesFM-2.5-200M"
+        if not self._is_synthetic:
+            print(
+                f"\nTimesFM-2.5-200M Metrics: MAE={mae:.4f}, RMSE={rmse:.4f}, "
+                f"sMAPE={smape:.4f}, MASE={mase:.4f}"
+            )
         _save_timesfm_svg_plot(
             context, y_true, point, q10, q90,
             {"mae": mae, "rmse": rmse, "mase": mase},
             plot_path, model_label,
         )
         self.assertTrue(os.path.isfile(plot_path))
+        if not self._is_synthetic:
+            print(f"Saved TimesFM [{model_label}] forecast plot to: {plot_path}")
 
     def test_forecast_determinism(self) -> None:
         """ Verify repeated TimesFM forecasts on identical context are deterministic."""
