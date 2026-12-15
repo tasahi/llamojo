@@ -415,3 +415,12 @@ from .lqm import (
     list_lqm_architectures,
     is_lqm_architecture,
 )
+from .timesfm import (
+    TimesFMConfig,
+    TimesFMTokenizerWeights,
+    TimesFMAttentionWeights,
+    TimesFMLayerWeights,
+    TimesFMHeadWeights,
+    TimesFMModelWeights,
+    load_timesfm_weights,
+)

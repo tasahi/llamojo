@@ -43,6 +43,7 @@ TESTS=(
     "tests/test_timestral_quant.mojo"
     "tests/test_timestral_categorical.mojo"
     "tests/test_timestral_parallel.mojo"
+    "tests/test_timesfm_phase1.mojo"
 )
 
 echo "============================================================"
