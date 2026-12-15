@@ -423,4 +423,12 @@ from .timesfm import (
     TimesFMHeadWeights,
     TimesFMModelWeights,
     load_timesfm_weights,
+    timesfm_revin_normalize,
+    timesfm_revin_denormalize,
+    TimesFMCausalRevINStats,
+    TimesFMPatchBuffer,
+    TimesFMTokenBuffer,
+    TimesFMPatchifyResult,
+    forward_timesfm_tokenizer,
+    timesfm_patchify_and_embed,
 )

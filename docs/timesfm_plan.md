@@ -52,7 +52,7 @@ This plan outlines the phased implementation of **Google TimesFM 2.5 (200M)** (`
   - `tests/test_timesfm_phase1.mojo`.
 - **Verification**: Synthetic GGUF round-trip and tensor shape/type validation pass.
 
-### Phase 2: Patching, Masking & RevIN [PENDING]
+### Phase 2: Patching, Masking & RevIN [COMPLETED]
 - **Deliverables**:
   - `src/llamojo/timesfm/patch.mojo`: Left-padding to multiples of `32`, binary missingness mask `[32 values, 32 mask]`, causal per-patch mean/std RevIN normalization & denormalization, and ResidualBlock tokenizer (`64 → 1280`).
   - `tests/test_timesfm_phase2.mojo`.
