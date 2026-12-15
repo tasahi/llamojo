@@ -242,6 +242,14 @@ $$\text{encoded}(c) = \frac{\text{smooth} \cdot \mu_{\text{item}} + \sum_{(t, c)
    - Verified that bit-level accuracy against PyTorch reference is strictly preserved ($\text{MAE} < 3 \times 10^{-6}$).
 
 
+### Post-Phase 5: LQM Registry, Multi-Patch Rollout & Verification Fixes [COMPLETED]
+*(Full documentation in [`docs/phases/timestral_lqm_and_rollout_fixes.md`](./phases/timestral_lqm_and_rollout_fixes.md))*
+
+- **Autoregressive Multi-Patch Rollout (`src/llamojo/timestral/forecast.mojo`):** Fixed the `h = 32` discontinuity for `t_horizon > patch_size` by rolling out one patch at a time, reducing `Timestral-28M` MAE from `1.7871` to `0.3174` on trend + seasonal backtesting.
+- **Pluggable LQM Registry (`src/llamojo/lqm.mojo`, `python/llamojo/lqm.py`):** Added `BaseQuantitativeForecaster`, `LQMRegistry`, `load_lqm`, and Mojo `LQMArchitectureInfo` / `list_lqm_architectures`.
+- **Standard Forecast Test, Auto-Download & Plotting (`tests/test_timestral_forecast.py`, `tools/convert_timestral_to_gguf.py`):** Added rolling-origin backtest with MAE/RMSE/sMAPE/MASE/Pinball/PICP80, zero-dependency HF download/conversion, SVG/matplotlib plotting, and `run-tests.sh` wiring.
+
+
 ---
 
 ## 6. Technical Risks & Mitigations
