@@ -46,7 +46,7 @@ Through automated reflection across `llama_cpp.Llama` and `llamojo.Llama`, we tr
 - **Details**: Added `llama_state_get_size`, `llama_state_get_data`, and `llama_state_set_data` to `src/llamojo/llama.mojo` and exported through `c_api.mojo`.
 - **Capabilities**:
   - Implemented `LlamaState` in `python/llamojo/llama.py` container holding `input_ids`, `scores`, `n_tokens`, `llama_state` bytes, `llama_state_size`, and `seed`.
-  - Serializes a structured binary payload (`LLAMOJOS` magic signature, cell metadata table, and complete active $K$ and $V$ activation buffers).
+  - Serializes a structured binary payload (`LLAMOJO2` magic signature, cell metadata table, and complete active $K$ and $V$ activation buffers).
   - Calling `state = llm.save_state()` followed by `llm.reset()` and `llm.load_state(state)` restores exact token generation trajectories deterministically.
 - **Reference**: [`docs/python_kv_cache_serialization.md`](./python_kv_cache_serialization.md)
 

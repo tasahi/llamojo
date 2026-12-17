@@ -14,7 +14,7 @@ Phases 1-3 complete implementation:
 from std.collections import List
 from std.memory import Pointer, unsafe_memset_zero, unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
-from std.sys.info import num_performance_cores, num_logical_cores
+from std.sys.info import num_performance_cores, num_logical_cores, size_of
 from std import time
 from std.math import exp, log
 from max.algorithm import parallelize
@@ -46,7 +46,7 @@ from .gguf import (
     GGUFValueType,
     gguf_load_from_file,
 )
-from .kv_cache import LlamaKVCache
+from .kv_cache import LlamaKVCache, LlamaKVCell
 from .lora import llama_lora_adapter, compute_lora_delta
 from .backend import (
     simd_info,
@@ -833,7 +833,11 @@ def _emit_dense_outputs(ctx: llama_context_p, batch: llama_batch, tok_idx: Int, 
         unsafe_memcpy(dest=ctx[].embeddings.unsafe_offset(tok_idx * dim), src=hidden, count=dim)
 
 def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
-    """ Run full autoregressive transformer forward pass on tokens in `batch`."""
+    """ Run full autoregressive transformer forward pass on tokens in `batch`.
+
+    Returns 0 on success, -1 on invalid arguments, and 1 if the batch does not fit in the KV cache
+    (as in llama.cpp). On a nonzero return nothing is decoded and the cache is unchanged.
+    """
     if Int(ctx) == 0 or batch.n_tokens <= 0:
         return -1
 
@@ -844,6 +848,29 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     var n_tokens = Int(batch.n_tokens)
     var sh = ctx[].pool.sh
     var workers = ctx[].pool.workers
+
+    # Dense models switch to slot-indexed KV once any sequence other than 0 is used. The switch is
+    # sticky: position-indexed writes would overwrite slots owned by other sequences.
+    var multi_seq = cfg.arch != "gemma4" and ctx[].kv_cache.multi_seq_active
+    if cfg.arch != "gemma4" and not multi_seq and Int(batch.seq_id) != 0:
+        for t in range(n_tokens):
+            if batch.seq_id[unsafe_offset=t][unsafe_offset=0] != 0:
+                multi_seq = True
+                break
+
+    # Reject batches that do not fit before touching the cache
+    if multi_seq:
+        var seq_ids = List[llama_seq_id]()
+        for t in range(n_tokens):
+            seq_ids.append(batch.seq_id[unsafe_offset=t][unsafe_offset=0] if Int(batch.seq_id) != 0 else 0)
+        if not ctx[].kv_cache.can_alloc(batch.pos, seq_ids):
+            return 1
+        ctx[].kv_cache.multi_seq_active = True
+    else:
+        for t in range(n_tokens):
+            var p = Int(batch.pos[unsafe_offset=t])
+            if p < 0 or p >= ctx[].max_ctx:
+                return 1
 
     if cfg.arch == "gemma4":
         var has_embd = Int(batch.embd) != 0
@@ -943,13 +970,6 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
         return 0
 
     # Dense architectures (Llama, Mistral, Ministral)
-    var multi_seq = ctx[].kv_cache.multi_seq_active
-    if not multi_seq and Int(batch.seq_id) != 0:
-        for t in range(n_tokens):
-            if batch.seq_id[unsafe_offset=t][unsafe_offset=0] != 0:
-                multi_seq = True
-                break
-
     var layers = model[].layers.unsafe_ptr()
     if not multi_seq and n_tokens > 1 and dense_batch_supported(layers, cfg.n_layers):
         # Batched prefill: up to DENSE_UBATCH tokens go through each layer together
@@ -1196,6 +1216,11 @@ def llama_kv_cache_prefix_restore(ctx: llama_context_p, prompt_len: llama_pos):
 
 # ─── Context State Serialization API (Gap 4: save_state & load_state) ────────
 
+# "LLAMOJO2": version 1 ("LLAMOJOS") stored truncated cell metadata and no multi-sequence flag
+comptime STATE_MAGIC: UInt64 = 0x4C4C414D4F4A4F32
+# magic, n_tokens, max_ctx, total size, multi_seq_active (8 bytes each)
+comptime STATE_HEADER_BYTES: Int = 40
+
 @always_inline
 def llama_state_get_size(ctx: llama_context_p) -> UInt64:
     """ Return exact byte size needed to serialize context state (KV cache + metadata)."""
@@ -1213,9 +1238,8 @@ def llama_state_get_size(ctx: llama_context_p) -> UInt64:
         k_q8_bytes = total_layer_tokens * bpt
         v_q8_bytes = total_layer_tokens * bpt
 
-    var cells_bytes = ctx[].kv_cache.max_ctx * 8
-    var header_bytes = 32  # magic(8) + n_tokens(8) + max_ctx(8) + total_payload(8)
-    return UInt64(header_bytes + cells_bytes + k_f32_bytes + v_f32_bytes + k_q8_bytes + v_q8_bytes)
+    var cells_bytes = ctx[].kv_cache.max_ctx * size_of[LlamaKVCell]()
+    return UInt64(STATE_HEADER_BYTES + cells_bytes + k_f32_bytes + v_f32_bytes + k_q8_bytes + v_q8_bytes)
 
 def llama_state_get_data(ctx: llama_context_p, dst: BytePtr, size: UInt64) -> UInt64:
     """ Serialize context state into dst buffer. Returns number of bytes written."""
@@ -1237,16 +1261,17 @@ def llama_state_get_data(ctx: llama_context_p, dst: BytePtr, size: UInt64) -> UI
         k_q8_bytes = total_layer_tokens * bpt
         v_q8_bytes = total_layer_tokens * bpt
 
-    var cells_bytes = ctx[].kv_cache.max_ctx * 8
+    var cells_bytes = ctx[].kv_cache.max_ctx * size_of[LlamaKVCell]()
 
-    # 1. Header (32 bytes)
+    # 1. Header
     var u64_ptr = dst.unsafe_bitcast[UInt64]()
-    u64_ptr[unsafe_offset=0] = 0x4C4C414D4F4A4F53  # "LLAMOJOS"
+    u64_ptr[unsafe_offset=0] = STATE_MAGIC
     u64_ptr[unsafe_offset=1] = UInt64(ctx[].n_tokens)
     u64_ptr[unsafe_offset=2] = UInt64(ctx[].kv_cache.max_ctx)
     u64_ptr[unsafe_offset=3] = needed
+    u64_ptr[unsafe_offset=4] = UInt64(1) if ctx[].kv_cache.multi_seq_active else UInt64(0)
 
-    var off: Int = 32
+    var off: Int = STATE_HEADER_BYTES
 
     # 2. Cells metadata
     unsafe_memcpy(dest=dst.unsafe_offset(off), src=ctx[].kv_cache.cells.unsafe_bitcast[UInt8](), count=cells_bytes)
@@ -1271,15 +1296,19 @@ def llama_state_get_data(ctx: llama_context_p, dst: BytePtr, size: UInt64) -> UI
     return UInt64(off)
 
 def llama_state_set_data(ctx: llama_context_p, src: BytePtr, size: UInt64) -> UInt64:
-    """ Restore context state from src buffer. Returns number of bytes read."""
+    """ Restore context state from src buffer. Returns number of bytes read.
+
+    Returns 0 and leaves the context unchanged if the state has another format version or was saved
+    from a context with a different shape.
+    """
     if Int(ctx) == 0 or Int(src) == 0:
         return 0
-    if size < 32:
+    if size < UInt64(STATE_HEADER_BYTES):
         return 0
 
     var u64_ptr = src.unsafe_bitcast[UInt64]()
     var magic = u64_ptr[unsafe_offset=0]
-    if magic != 0x4C4C414D4F4A4F53:
+    if magic != STATE_MAGIC:
         return 0
 
     var saved_n_tokens = Int(u64_ptr[unsafe_offset=1])
@@ -1287,6 +1316,8 @@ def llama_state_set_data(ctx: llama_context_p, src: BytePtr, size: UInt64) -> UI
     var expected_size = u64_ptr[unsafe_offset=3]
 
     if saved_max_ctx != ctx[].kv_cache.max_ctx or size < expected_size:
+        return 0
+    if expected_size != llama_state_get_size(ctx):
         return 0
 
     var total_layer_tokens = ctx[].kv_cache.n_layer_kv * ctx[].kv_cache.max_ctx
@@ -1301,11 +1332,12 @@ def llama_state_set_data(ctx: llama_context_p, src: BytePtr, size: UInt64) -> UI
         k_q8_bytes = total_layer_tokens * bpt
         v_q8_bytes = total_layer_tokens * bpt
 
-    var cells_bytes = ctx[].kv_cache.max_ctx * 8
+    var cells_bytes = ctx[].kv_cache.max_ctx * size_of[LlamaKVCell]()
 
     ctx[].n_tokens = saved_n_tokens
+    ctx[].kv_cache.multi_seq_active = u64_ptr[unsafe_offset=4] != 0
 
-    var off: Int = 32
+    var off: Int = STATE_HEADER_BYTES
 
     # 2. Cells metadata
     unsafe_memcpy(dest=ctx[].kv_cache.cells.unsafe_bitcast[UInt8](), src=src.unsafe_offset(off), count=cells_bytes)

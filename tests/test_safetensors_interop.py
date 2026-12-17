@@ -273,7 +273,19 @@ class TestSafetensorsAndWeightMaps(unittest.TestCase):
         llm.eval([1, 5], all_logits=True)
         logits = llm.logits_all()
         self.assertEqual(logits.shape, (2, 16))
+        ggml_logits = np.array(logits, copy=True)
         llm.close()
+
+        # Both RoPE layouts describe the same model, so they must give the same logits. Position 1
+        # matters: RoPE is the identity at position 0.
+        self.assertEqual(int(get_scalar("llama.rope.type")), 0)
+        self.assertEqual(int(neox_reader.fields["llama.rope.type"].parts[-1][0]), 2)
+        llm_neox = Llama(model_path=neox_path, n_ctx=32)
+        llm_neox.eval([1, 5], all_logits=True)
+        np.testing.assert_allclose(np.array(llm_neox.logits_all()), ggml_logits, atol=1e-4)
+        llm_neox.close()
+        with self.assertRaises(ValueError):
+            convert_safetensors_to_gguf(model_dir, neox_path, arch="llama", rope_layout="NeoX")
 
 
 if __name__ == "__main__":

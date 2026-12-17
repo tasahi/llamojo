@@ -20,20 +20,21 @@ This capability allows applications to:
 
 ---
 
-## 2. Binary State Serialization Specification (`LLAMOJOS`)
+## 2. Binary State Serialization Specification (`LLAMOJO2`)
 
 The serialized binary payload produced by `llama_state_get_data` and read by `llama_state_set_data` follows a deterministic layout:
 
 ```
 +-------------------------------------------------------------------------------+
-|  Header (32 Bytes)                                                            |
-|  - uint64: Magic Identifier 0x4C4C414D4F4A4F53 ("LLAMOJOS")                   |
+|  Header (40 Bytes)                                                            |
+|  - uint64: Magic Identifier 0x4C4C414D4F4A4F32 ("LLAMOJO2")                   |
 |  - uint64: Current n_tokens                                                   |
 |  - uint64: Context max_ctx                                                    |
 |  - uint64: Total payload size in bytes                                        |
+|  - uint64: 1 if the cache is in multi-sequence (slot-indexed) mode, else 0    |
 +-------------------------------------------------------------------------------+
-|  Cell Metadata Table (max_ctx * 8 Bytes)                                      |
-|  - Array of LlamaKVCell { pos: int32, seq_id: int32 }                          |
+|  Cell Metadata Table (max_ctx * 16 Bytes)                                     |
+|  - Array of LlamaKVCell { pos: int32, seq_id: int32, seq_mask: uint64 }       |
 +-------------------------------------------------------------------------------+
 |  K Cache F32 Tensor (n_layer_kv * max_ctx * kv_dim * 4 Bytes)                 |
 +-------------------------------------------------------------------------------+
@@ -46,7 +47,11 @@ The serialized binary payload produced by `llama_state_get_data` and read by `ll
 ```
 
 Total state size is computed dynamically:
-$$\text{StateSize} = 32 + (8 \times \text{max\_ctx}) + 2 \times (\text{n\_layer\_kv} \times \text{max\_ctx} \times \text{kv\_dim} \times 4) + [Q8\_buffers]$$
+$$\text{StateSize} = 40 + (16 \times \text{max\_ctx}) + 2 \times (\text{n\_layer\_kv} \times \text{max\_ctx} \times \text{kv\_dim} \times 4) + [Q8\_buffers]$$
+
+`llama_state_set_data` returns 0 and leaves the context unchanged when the format version or the context
+shape (`max_ctx`, layers, KV width, KV type) differs. States saved in the earlier `LLAMOJOS` format are
+rejected: they held incomplete cell metadata, so the prompt has to be evaluated again.
 
 ---
 

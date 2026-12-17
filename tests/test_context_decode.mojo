@@ -1,9 +1,18 @@
 """ Unit tests for Phase 3: KV Cache, PageTable, llama_batch, context, and multi-layer llama_decode."""
 
 from std.testing import assert_true, assert_equal, assert_almost_equal
+from std.memory import Pointer
 from std.memory.alloc import unsafe_alloc
 
+from llamojo.llama import llama_model_p, llama_context_p
 from llamojo import (
+    ModelConfig,
+    LayerWeights,
+    llama_model_from_memory,
+    llama_state_get_size,
+    llama_state_get_data,
+    llama_state_set_data,
+    null_ptr,
     GGMLType,
     llama_backend_init,
     llama_backend_free,
@@ -370,6 +379,243 @@ def test_prefix_shared_multi_seq_kv_cache() raises:
     wd.unsafe_free()
     print("  ✓ Prefix-shared multi-sequence KV cache parity verified")
 
+def _random_buf(n: Int, seed: Int, scale: Float32) -> Pointer[Float32, MutUntrackedOrigin]:
+    """ Allocate `n` deterministic pseudo-random floats in `[-scale, scale]`."""
+    var p = unsafe_alloc[Float32](n)
+    var s = seed
+    for i in range(n):
+        s = (s * 1103515245 + 12345) & 0x7FFFFFFF
+        p[unsafe_offset=i] = (Float32((s >> 8) % 2001) / 1000.0 - 1.0) * scale
+    return p
+
+def _random_model(vocab_size: Int) -> llama_model_p:
+    """ Build a 2-layer random FP32 model whose output depends strongly on the attended history."""
+    var dim = 32
+    var ff = 64
+    var kv_dim = 16
+    var cfg = ModelConfig()
+    cfg.arch = "llama"
+    cfg.hidden_dim = dim
+    cfg.intermediate_dim = ff
+    cfg.n_heads = 4
+    cfg.n_kv_heads = 2
+    cfg.head_dim = 8
+    cfg.n_layers = 2
+    cfg.vocab_size = vocab_size
+    cfg.max_seq_len = 128
+    cfg.rope_theta = 100000.0
+    cfg.rope_type = 2
+    var layers = List[LayerWeights]()
+    for l in range(cfg.n_layers):
+        var lw = LayerWeights()
+        lw.attn_norm = _random_buf(dim, 10 + l, 1.0)
+        lw.ffn_norm = _random_buf(dim, 20 + l, 1.0)
+        lw.wq = _random_buf(dim * dim, 30 + l, 0.4).unsafe_bitcast[UInt8]()
+        lw.wk = _random_buf(kv_dim * dim, 40 + l, 0.4).unsafe_bitcast[UInt8]()
+        lw.wv = _random_buf(kv_dim * dim, 50 + l, 0.4).unsafe_bitcast[UInt8]()
+        lw.wo = _random_buf(dim * dim, 60 + l, 0.4).unsafe_bitcast[UInt8]()
+        lw.w_gate = _random_buf(ff * dim, 70 + l, 0.3).unsafe_bitcast[UInt8]()
+        lw.w_up = _random_buf(ff * dim, 80 + l, 0.3).unsafe_bitcast[UInt8]()
+        lw.w_down = _random_buf(dim * ff, 90 + l, 0.3).unsafe_bitcast[UInt8]()
+        layers.append(lw^)
+    return llama_model_from_memory(
+        cfg^, _random_buf(vocab_size * dim, 1, 0.5), _random_buf(dim, 2, 1.0), null_ptr[Float32](), layers^
+    )
+
+def _test_context(model: llama_model_p, n_ctx: Int) -> llama_context_p:
+    """ Single-threaded context with `n_ctx` KV slots."""
+    var cparams = llama_context_default_params()
+    cparams.n_ctx = type_of(cparams.n_ctx)(n_ctx)
+    cparams.n_batch = 16
+    cparams.n_threads = 1
+    return llama_init_from_model(model, cparams)
+
+def _decode_one(ctx: llama_context_p, token: Int, pos: Int, seq: Int) -> Int32:
+    """ Decode one token and return the `llama_decode` status."""
+    var batch = llama_batch_init(1, 0, 1)
+    batch.token[unsafe_offset=0] = Int32(token)
+    batch.pos[unsafe_offset=0] = Int32(pos)
+    batch.seq_id[unsafe_offset=0][unsafe_offset=0] = Int32(seq)
+    batch.logits[unsafe_offset=0] = 1
+    var rc = llama_decode(ctx, batch)
+    llama_batch_free(batch)
+    return rc
+
+def _token(seq: Int, pos: Int, vocab_size: Int) -> Int:
+    """ Deterministic token stream that differs between sequences."""
+    return (seq * 13 + pos * 7 + 3) % vocab_size
+
+def _check_interleaved(model: llama_model_p, vocab_size: Int, n_prompt: Int, share_prefix: Bool) raises:
+    """ Interleave 4 sequences (0..3) and compare each step with a fresh single-sequence context."""
+    var n_seq = 4
+    var n_new = 12
+    var ctx = _test_context(model, 128)
+    for p in range(n_prompt):
+        assert_equal(_decode_one(ctx, _token(99, p, vocab_size), p, 0), 0)
+    if share_prefix:
+        for s in range(1, n_seq):
+            llama_kv_cache_seq_cp(ctx, 0, Int32(s), 0, Int32(n_prompt))
+
+    var refs = List[llama_context_p]()
+    for _ in range(n_seq):
+        var ref_ctx = _test_context(model, 128)
+        for p in range(n_prompt):
+            assert_equal(_decode_one(ref_ctx, _token(99, p, vocab_size), p, 0), 0)
+        refs.append(ref_ctx)
+
+    for step in range(n_new):
+        var pos = n_prompt + step
+        # Highest sequence first, so that other sequences claim slots before seq 0 reaches them
+        for s in range(n_seq - 1, -1, -1):
+            var tok = _token(s, pos, vocab_size)
+            assert_equal(_decode_one(ctx, tok, pos, s), 0)
+            assert_equal(_decode_one(refs[s], tok, pos, 0), 0)
+            var got = llama_get_logits_ith(ctx, 0)
+            var want = llama_get_logits_ith(refs[s], 0)
+            for v in range(vocab_size):
+                assert_almost_equal(got[unsafe_offset=v], want[unsafe_offset=v], atol=1e-5)
+
+    for s in range(n_seq):
+        llama_free(refs[s])
+    llama_free(ctx)
+
+def test_interleaved_sequences_including_seq0() raises:
+    print("Testing interleaved rollouts that keep using seq 0...")
+    var vocab_size = 48
+    var model = _random_model(vocab_size)
+    _check_interleaved(model, vocab_size, n_prompt=4, share_prefix=True)
+    # Independent sequences, never forked with seq_cp
+    _check_interleaved(model, vocab_size, n_prompt=0, share_prefix=False)
+    llama_model_free(model)
+    print("  ✓ Interleaved sequences 0..3 match independent decodes")
+
+def test_full_kv_cache_is_reported() raises:
+    print("Testing llama_decode status when the KV cache is full...")
+    var vocab_size = 48
+    var model = _random_model(vocab_size)
+
+    # 1. Forked sequences: 4 prompt + 2 + 2 completion tokens fill 8 slots
+    var ctx = _test_context(model, 8)
+    for p in range(4):
+        assert_equal(_decode_one(ctx, _token(99, p, vocab_size), p, 0), 0)
+    llama_kv_cache_seq_cp(ctx, 0, 1, 0, 4)
+    llama_kv_cache_seq_cp(ctx, 0, 2, 0, 4)
+    assert_equal(_decode_one(ctx, 5, 4, 1), 0)
+    assert_equal(_decode_one(ctx, 6, 4, 2), 0)
+
+    # 2. A 3-token batch does not fit in the 2 remaining slots: rejected as a whole
+    var big = llama_batch_init(3, 0, 1)
+    for i in range(3):
+        big.token[unsafe_offset=i] = 7
+        big.pos[unsafe_offset=i] = Int32(5 + i)
+        big.seq_id[unsafe_offset=i][unsafe_offset=0] = 1
+    assert_equal(llama_decode(ctx, big), 1)
+    llama_batch_free(big)
+    var n_free = 0
+    for i in range(8):
+        if ctx[].kv_cache.cells[unsafe_offset=i].pos == -1:
+            n_free += 1
+    assert_equal(n_free, 2)
+
+    # 3. The last slots are still usable, and then the cache reports that it is full
+    assert_equal(_decode_one(ctx, 7, 5, 1), 0)
+    assert_equal(_decode_one(ctx, 8, 5, 2), 0)
+    assert_equal(_decode_one(ctx, 9, 6, 1), 1)
+    for p in range(4):
+        assert_equal(ctx[].kv_cache.cells[unsafe_offset=p].pos, Int32(p))
+        assert_true(ctx[].kv_cache.has_seq(p, 1))
+
+    # 4. Releasing a sequence makes room again
+    assert_true(llama_kv_cache_seq_rm(ctx, 2, -1, -1))
+    assert_equal(_decode_one(ctx, 9, 6, 1), 0)
+    llama_free(ctx)
+
+    # 5. Single sequence: a position outside the context is rejected, one token or batched
+    var flat = _test_context(model, 8)
+    var toks = unsafe_alloc[llama_token](9)
+    for i in range(9):
+        toks[unsafe_offset=i] = Int32(i)
+    var too_long = llama_batch_get_one(toks, 9)
+    assert_equal(llama_decode(flat, too_long), 1)
+    var fits = llama_batch_get_one(toks, 8)
+    assert_equal(llama_decode(flat, fits), 0)
+    assert_equal(_decode_one(flat, 1, 8, 0), 1)
+    llama_batch_free(too_long)
+    llama_batch_free(fits)
+    toks.unsafe_free()
+    llama_free(flat)
+    llama_model_free(model)
+    print("  ✓ Full KV cache returns 1 and leaves the cache intact")
+
+def test_state_roundtrip_multi_seq() raises:
+    print("Testing state save/restore of a forked multi-sequence context...")
+    var vocab_size = 48
+    var n_ctx = 24
+    var model = _random_model(vocab_size)
+
+    # 4 prompt tokens on seq 0, shared with seqs 1 and 2, then 4 tokens each: 16 of 24 slots
+    var ctx = _test_context(model, n_ctx)
+    for p in range(4):
+        assert_equal(_decode_one(ctx, _token(99, p, vocab_size), p, 0), 0)
+    for s in range(1, 3):
+        llama_kv_cache_seq_cp(ctx, 0, Int32(s), 0, 4)
+    for pos in range(4, 8):
+        for s in range(2, -1, -1):
+            assert_equal(_decode_one(ctx, _token(s, pos, vocab_size), pos, s), 0)
+
+    var size = llama_state_get_size(ctx)
+    var state = unsafe_alloc[UInt8](Int(size))
+    assert_equal(llama_state_get_data(ctx, state, size), size)
+
+    # Restore into a fresh context: metadata of every cell and the cache mode must survive
+    var restored = _test_context(model, n_ctx)
+    assert_equal(llama_state_set_data(restored, state, size), size)
+    assert_true(restored[].kv_cache.multi_seq_active)
+    for i in range(n_ctx):
+        ref want = ctx[].kv_cache.cells[unsafe_offset=i]
+        ref got = restored[].kv_cache.cells[unsafe_offset=i]
+        assert_equal(got.pos, want.pos)
+        assert_equal(got.seq_id, want.seq_id)
+        assert_equal(got.seq_mask, want.seq_mask)
+
+    # Both contexts must continue identically. Seq 0 goes first: without the mode flag it would
+    # fall back to position-indexed slots and overwrite the other sequences.
+    for pos in range(8, 10):
+        for s in range(3):
+            var tok = _token(s, pos, vocab_size)
+            assert_equal(_decode_one(ctx, tok, pos, s), 0)
+            assert_equal(_decode_one(restored, tok, pos, s), 0)
+            for v in range(vocab_size):
+                assert_equal(
+                    llama_get_logits_ith(restored, 0)[unsafe_offset=v],
+                    llama_get_logits_ith(ctx, 0)[unsafe_offset=v],
+                )
+
+    # A single-sequence state resets the mode of a context that was forked before
+    var flat = _test_context(model, n_ctx)
+    assert_equal(_decode_one(flat, 1, 0, 0), 0)
+    assert_equal(llama_state_get_data(flat, state, size), size)
+    assert_equal(llama_state_set_data(restored, state, size), size)
+    assert_true(not restored[].kv_cache.multi_seq_active)
+
+    # Rejected without touching the context: truncated data, other shape, old format version
+    var header = state.unsafe_bitcast[UInt64]()
+    var zero = UInt64(0)
+    assert_equal(llama_state_set_data(ctx, state, size - 1), zero)
+    header[unsafe_offset=3] = size - 64
+    assert_equal(llama_state_set_data(ctx, state, size), zero)
+    header[unsafe_offset=3] = size
+    header[unsafe_offset=0] = 0x4C4C414D4F4A4F53
+    assert_equal(llama_state_set_data(ctx, state, size), zero)
+    assert_true(ctx[].kv_cache.multi_seq_active)
+
+    state.unsafe_free()
+    llama_free(flat)
+    llama_free(restored)
+    llama_free(ctx)
+    llama_model_free(model)
+    print("  ✓ Multi-sequence state round-trip verified")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 3 Test Suite")
@@ -379,5 +625,8 @@ def main() raises:
     test_batch_lifecycle()
     test_full_decode_pipeline()
     test_prefix_shared_multi_seq_kv_cache()
+    test_interleaved_sequences_including_seq0()
+    test_full_kv_cache_is_reported()
+    test_state_roundtrip_multi_seq()
     print("All Phase 3 tests passed! ✓")
 

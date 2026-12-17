@@ -190,6 +190,34 @@ def test_gguf_write_fp32_model_roundtrip() raises:
     ctx.free()
     print("  ✓ GGUF v3 FP32 writer round-trip verified")
 
+def test_rope_layout_metadata() raises:
+    """ `rope_type` must follow the Q/K layout keys written by ggojo and convert.py."""
+    var path = "/tmp/llamojo_test_rope_layout.gguf"
+    var w = unsafe_alloc[Float32](4)
+    for i in range(4):
+        w[unsafe_offset=i] = 1.0
+
+    # 0: no key (standard GGUF), 1: integer key = 2, 2: layout string only, 3: integer key = 0
+    var expected: List[Int32] = [0, 2, 2, 0]
+    for i in range(4):
+        var meta = Dict[String, GGUFValue]()
+        meta["general.architecture"] = GGUFValue.from_string("llama")
+        if i == 1:
+            meta["llama.rope.type"] = GGUFValue.from_int(GGUFValueType.INT32, 2)
+        elif i == 2:
+            meta["general.rope_layout"] = GGUFValue.from_string("neox")
+        elif i == 3:
+            meta["llama.rope.type"] = GGUFValue.from_int(GGUFValueType.INT32, 0)
+        var dims: List[UInt64] = [4]
+        var tensors = List[GGUFFP32Tensor]()
+        tensors.append(GGUFFP32Tensor("output_norm.weight", dims^, w))
+        gguf_write_fp32_model(path, meta, tensors)
+        var ctx = gguf_load_from_file(path, use_mmap=False, check_tensors=True)
+        assert_equal(ctx.build_model_config().rope_type, expected[i])
+        ctx.free()
+    w.unsafe_free()
+    print("  ✓ RoPE layout metadata is loaded into ModelConfig")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 1 GGUF & Type Tests")
@@ -198,5 +226,6 @@ def main() raises:
     test_f16_and_bf16_conversions()
     test_gguf_mmap_and_heap_loader()
     test_gguf_write_fp32_model_roundtrip()
+    test_rope_layout_metadata()
     print("All GGUF tests passed! ✓")
 

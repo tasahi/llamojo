@@ -9,6 +9,7 @@ Implements:
 
 from std.collections import List, Span
 from .types import llama_token
+from .unicode_classes import is_unicode_letter, is_unicode_number, is_unicode_space
 from .vocab import llama_vocab_p
 
 
@@ -286,117 +287,116 @@ def _is_ascii_digit(b: UInt8) -> Bool:
     return b >= 48 and b <= 57
 
 
-@always_inline
-def _to_lower_ascii(b: UInt8) -> UInt8:
-    """ Convert uppercase ASCII letter to lowercase."""
-    if b >= 65 and b <= 90:
-        return b + 32
-    return b
+def _match_contraction(ptr: Pointer[UInt8, _], i: Int, n: Int) -> Int:
+    """ Return contraction byte length (2 or 3) at `i` if `'s|'t|'re|'ve|'m|'ll|'d`, else 0.
 
-
-def _match_contraction(text: String, i: Int, n: Int) -> Int:
-    """ Return contraction byte length (2 or 3) at `i` if `'s|'t|'re|'ve|'m|'ll|'d`, else 0."""
-    var ptr = text.unsafe_ptr()
-    if i >= n or ptr[unsafe_offset=i] != 39:
+    Case-sensitive, like the GPT-2 regex.
+    """
+    if i + 1 >= n or ptr[unsafe_offset=i] != 39:
         return 0
-    if i + 1 < n:
-        var c1 = _to_lower_ascii(ptr[unsafe_offset=i + 1])
-        if c1 == 115 or c1 == 116 or c1 == 109 or c1 == 100:  # 's, 't, 'm, 'd
-            return 2
-        if i + 2 < n:
-            var c2 = _to_lower_ascii(ptr[unsafe_offset=i + 2])
-            if (c1 == 114 and c2 == 101) or (c1 == 118 and c2 == 101) or (c1 == 108 and c2 == 108):
-                return 3  # 're, 've, 'll
+    var c1 = ptr[unsafe_offset=i + 1]
+    if c1 == 115 or c1 == 116 or c1 == 109 or c1 == 100:  # 's, 't, 'm, 'd
+        return 2
+    if i + 2 < n:
+        var c2 = ptr[unsafe_offset=i + 2]
+        if (c1 == 114 and c2 == 101) or (c1 == 118 and c2 == 101) or (c1 == 108 and c2 == 108):
+            return 3  # 're, 've, 'll
     return 0
 
 
+comptime _CLASS_LETTER: Int = 0
+comptime _CLASS_NUMBER: Int = 1
+comptime _CLASS_SPACE: Int = 2
+comptime _CLASS_OTHER: Int = 3
+
+
+def _char_at(ptr: Pointer[UInt8, _], i: Int, n: Int) -> Tuple[Int, Int]:
+    """ Decode the UTF-8 character at byte `i` and return `(character class, byte length)`."""
+    var b0 = UInt32(ptr[unsafe_offset=i])
+    var cp = b0
+    var length = 1
+    if b0 >= 0xF0 and i + 3 < n:
+        cp = b0 & 0x07
+        length = 4
+    elif b0 >= 0xE0 and b0 < 0xF0 and i + 2 < n:
+        cp = b0 & 0x0F
+        length = 3
+    elif b0 >= 0xC0 and b0 < 0xE0 and i + 1 < n:
+        cp = b0 & 0x1F
+        length = 2
+    for k in range(1, length):
+        cp = (cp << 6) | UInt32(ptr[unsafe_offset=i + k] & 0x3F)
+
+    if is_unicode_letter(cp):
+        return (_CLASS_LETTER, length)
+    if is_unicode_number(cp):
+        return (_CLASS_NUMBER, length)
+    if is_unicode_space(cp):
+        return (_CLASS_SPACE, length)
+    return (_CLASS_OTHER, length)
+
+
 def _split_smollm_chunks(text: String) -> List[String]:
-    """ Split raw UTF-8 text into pre-tokenization chunks following SmolLM2 (`pre="smollm"`) rules."""
+    """ Split raw UTF-8 text into pre-tokenization chunks following SmolLM2 (`pre="smollm"`) rules.
+
+    Equivalent to the two steps in SmolLM2's `tokenizer.json`: `Digits(individual_digits=True)`
+    isolates every `\\p{N}` character, then the GPT-2 regex splits each span in between:
+    `'s|'t|'re|'ve|'m|'ll|'d| ?\\p{L}+| ?\\p{N}+| ?[^\\s\\p{L}\\p{N}]+|\\s+(?!\\S)|\\s+`.
+    A digit therefore ends a span, so whitespace before it is never split.
+    """
     var chunks = List[String]()
     var n = text.byte_length()
-    var i = 0
     var ptr = text.unsafe_ptr()
+    var i = 0
 
     while i < n:
-        var b = ptr[unsafe_offset=i]
-        # 1. Individual digit (\p{N})
-        if _is_ascii_digit(b):
-            chunks.append(String(text[byte=i:i + 1]))
-            i += 1
-            continue
-
-        # 2. Contractions ('s, 't, 're, 've, 'm, 'll, 'd)
-        var clen = _match_contraction(text, i, n)
-        if clen > 0:
-            chunks.append(String(text[byte=i:i + clen]))
-            i += clen
-            continue
-
-        # 3. Newline / CR runs (with trailing spaces)
-        if b == 13 or b == 10:
-            var start = i
-            while i < n and (ptr[unsafe_offset=i] == 13 or ptr[unsafe_offset=i] == 10):
-                i += 1
-            var sp_start = i
-            while i < n and (ptr[unsafe_offset=i] == 32 or ptr[unsafe_offset=i] == 9):
-                i += 1
-            if i < n and (i - sp_start) > 0:
-                var next_b = ptr[unsafe_offset=i]
-                if _is_ascii_letter(next_b) or next_b >= 128:
-                    i -= 1
-            chunks.append(String(text[byte=start:i]))
-            continue
-
-        # 4. Leading space + word, or whitespace run
-        if b == 32 or b == 9:
-            if b == 32 and i + 1 < n:
-                var next_b = ptr[unsafe_offset=i + 1]
-                if _is_ascii_letter(next_b) or next_b >= 128:
-                    var start = i
-                    i += 1
-                    while i < n and (_is_ascii_letter(ptr[unsafe_offset=i]) or ptr[unsafe_offset=i] >= 128):
-                        i += 1
-                    chunks.append(String(text[byte=start:i]))
-                    continue
-                if not _is_ascii_digit(next_b) and next_b != 32 and next_b != 9 and next_b != 10 and next_b != 13:
-                    var start = i
-                    i += 1
-                    while i < n:
-                        var cb = ptr[unsafe_offset=i]
-                        if _is_ascii_letter(cb) or _is_ascii_digit(cb) or cb >= 128 or cb == 32 or cb == 9 or cb == 10 or cb == 13:
-                            break
-                        if _match_contraction(text, i, n) > 0:
-                            break
-                        i += 1
-                    chunks.append(String(text[byte=start:i]))
-                    continue
-            var start = i
-            while i < n and (ptr[unsafe_offset=i] == 32 or ptr[unsafe_offset=i] == 9):
-                if i + 1 < n and ptr[unsafe_offset=i] == 32 and (_is_ascii_letter(ptr[unsafe_offset=i + 1]) or ptr[unsafe_offset=i + 1] >= 128):
-                    if i > start:
-                        break
-                i += 1
-            chunks.append(String(text[byte=start:i]))
-            continue
-
-        # 5. Word (\p{L}+, including UTF-8 multi-byte letters)
-        if _is_ascii_letter(b) or b >= 128:
-            var start = i
-            while i < n and (_is_ascii_letter(ptr[unsafe_offset=i]) or ptr[unsafe_offset=i] >= 128):
-                i += 1
-            chunks.append(String(text[byte=start:i]))
-            continue
-
-        # 6. Punctuation / symbols
         var start = i
-        i += 1
+        var first = _char_at(ptr, i, n)
+
+        # 1. Individual digit
+        if first[0] == _CLASS_NUMBER:
+            i += first[1]
+            chunks.append(String(text[byte=start:i]))
+            continue
+
+        # 2. Contraction
+        var clen = _match_contraction(ptr, i, n)
+        if clen > 0:
+            i += clen
+            chunks.append(String(text[byte=start:i]))
+            continue
+
+        # 3. Run of letters or of symbols, with an optional single leading space
+        var run_class = first[0]
+        var run_start = i
+        if ptr[unsafe_offset=i] == 32 and i + 1 < n:
+            var after = _char_at(ptr, i + 1, n)
+            if after[0] == _CLASS_LETTER or after[0] == _CLASS_OTHER:
+                run_class = after[0]
+                run_start = i + 1
+        if run_class != _CLASS_SPACE:
+            i = run_start
+            while i < n:
+                var c = _char_at(ptr, i, n)
+                if c[0] != run_class:
+                    break
+                i += c[1]
+            chunks.append(String(text[byte=start:i]))
+            continue
+
+        # 4. Whitespace run. Before a letter or symbol the last whitespace character is left for the
+        #    next chunk (`\\s+(?!\\S)`), unless it is the only one (`\\s+`).
+        var last = i
+        var next_class = _CLASS_NUMBER
         while i < n:
-            var cb = ptr[unsafe_offset=i]
-            if _is_ascii_letter(cb) or _is_ascii_digit(cb) or cb >= 128 or cb == 32 or cb == 9 or cb == 10 or cb == 13:
+            var c = _char_at(ptr, i, n)
+            next_class = c[0]
+            if c[0] != _CLASS_SPACE:
                 break
-            if _match_contraction(text, i, n) > 0:
-                break
-            i += 1
+            last = i
+            i += c[1]
+        if i < n and next_class != _CLASS_NUMBER and last > start:
+            i = last
         chunks.append(String(text[byte=start:i]))
 
     return chunks^

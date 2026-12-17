@@ -282,10 +282,13 @@ struct LlamaKVCache(Movable):
             self.cells[unsafe_offset=slot].seq_mask = UInt64(1) << UInt64(seq_id)
 
     def alloc_slot(mut self, pos: llama_pos, seq_id: llama_seq_id) -> Int:
-        """ Allocate or reuse a physical KV slot for `(seq_id, pos)`."""
+        """ Allocate or reuse a physical KV slot for `(seq_id, pos)`, or return -1 if the cache is full."""
         if seq_id == 0 and pos >= 0 and Int(pos) < self.max_ctx:
-            var m = self.cells[unsafe_offset=Int(pos)].seq_mask
-            if m == 0 or m == UInt64(1):
+            # Prefer slot == pos, but only if it is free or already holds (seq 0, pos): after a fork
+            # the slot may hold another position of seq 0, which must not be overwritten.
+            ref cell = self.cells[unsafe_offset=Int(pos)]
+            var is_free = cell.seq_mask == 0 and cell.seq_id == -1
+            if is_free or (cell.seq_mask == UInt64(1) and cell.pos == pos):
                 self.mark_cell(Int(pos), pos, seq_id)
                 return Int(pos)
 
@@ -299,7 +302,20 @@ struct LlamaKVCache(Movable):
                 self.mark_cell(i, pos, seq_id)
                 return i
 
-        return 0
+        return -1
+
+    def can_alloc(mut self, positions: Pointer[llama_pos, MutUntrackedOrigin], seq_ids: List[llama_seq_id]) -> Bool:
+        """ Return True if every `(seq_ids[i], positions[i])` fits; cell metadata is left unchanged."""
+        var saved = unsafe_alloc[LlamaKVCell](self.max_ctx)
+        unsafe_memcpy(dest=saved, src=self.cells, count=self.max_ctx)
+        var ok = True
+        for i in range(len(seq_ids)):
+            if self.alloc_slot(positions[unsafe_offset=i], seq_ids[i]) < 0:
+                ok = False
+                break
+        unsafe_memcpy(dest=self.cells, src=saved, count=self.max_ctx)
+        saved.unsafe_free()
+        return ok
 
     def prefix_restore(mut self, prompt_len: llama_pos):
         """ Free all KV cells with `pos >= prompt_len`, preserving the shared prompt prefix."""

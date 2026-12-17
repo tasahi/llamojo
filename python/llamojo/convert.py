@@ -242,6 +242,8 @@ def convert_safetensors_to_gguf(
     rope_layout: str = "ggml",
 ) -> str:
     """ Convert Hugging Face safetensors directory + config.json to a runnable GGUF file."""
+    if rope_layout not in ("ggml", "neox"):
+        raise ValueError(f"rope_layout must be 'ggml' or 'neox', got {rope_layout!r}")
     model_dir = os.path.abspath(model_dir)
     config_path = os.path.join(model_dir, "config.json")
     if not os.path.isfile(config_path):
@@ -316,6 +318,8 @@ def convert_safetensors_to_gguf(
         (f"{arch}.attention.head_count_kv", GGUF_TYPE_UINT32, struct.pack("<I", n_kv_heads)),
         (f"{arch}.rope.freq_base", GGUF_TYPE_FLOAT32, struct.pack("<f", float(rope_theta))),
         (f"{arch}.rope.dimension_count", GGUF_TYPE_UINT32, struct.pack("<I", head_dim)),
+        (f"{arch}.rope.type", GGUF_TYPE_INT32, struct.pack("<i", 2 if rope_layout == "neox" else 0)),
+        ("general.rope_layout", GGUF_TYPE_STRING, _pack_str(rope_layout)),
         (f"{arch}.attention.layer_norm_rms_epsilon", GGUF_TYPE_FLOAT32, struct.pack("<f", float(norm_eps))),
         (f"{arch}.vocab_size", GGUF_TYPE_UINT32, struct.pack("<I", vocab_size)),
     ]

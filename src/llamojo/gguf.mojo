@@ -379,6 +379,10 @@ struct GGUFContext(Movable):
         cfg.n_layers = self.get_int(arch + ".block_count", 0)
         cfg.max_seq_len = self.get_int(arch + ".context_length", 2048)
         cfg.rope_theta = self.get_float(arch + ".rope.freq_base", 10000.0)
+        # Q/K weight layout written by ggojo and convert.py; standard GGUF files carry neither key
+        # and are GGML-permuted (rope_type 0).
+        var layout_default = 2 if self.get_string("general.rope_layout", "") == "neox" else 0
+        cfg.rope_type = Int32(self.get_int(arch + ".rope.type", layout_default))
         cfg.rope_freq_scale = self.get_float(arch + ".rope.scaling.factor", 1.0)
         cfg.norm_eps = self.get_float(arch + ".attention.layer_norm_rms_epsilon", 1e-5)
         cfg.n_experts = self.get_int(arch + ".expert_count", 0)

@@ -463,6 +463,34 @@ def test_smollm2_pretokenizer_and_byte_decode() raises:
     assert_equal(con_chunks[2], " it")
     assert_equal(con_chunks[3], "'s")
 
+    # Expected chunks come from the pre-tokenizer in SmolLM2's tokenizer.json. "|" separates chunks.
+    var cases = [
+        # Whitespace run before text: the last whitespace character is split off
+        ("a\n\nb", "a|\n|\n|b"),
+        ("a\n\n  b", "a|\n\n | b"),
+        ("a\t\tb", "a|\t|\t|b"),
+        ("\r\nb", "\r|\n|b"),
+        ("a  (b", "a| | (|b"),
+        # ... but not before a digit or at the end of the text
+        ("a\n\n12", "a|\n\n|1|2"),
+        ("a  1", "a|  |1"),
+        ("a \n", "a| \n"),
+        # Non-ASCII digits, spaces, punctuation and combining marks
+        ("½ ²٣٤", "½| |²|٣|٤"),
+        ("a\u00a0b", "a|\u00a0|b"),
+        ("“né” x", "“|né|”| x"),
+        ("e\u0301a", "e|\u0301|a"),
+        # Contractions are case-sensitive and only match at the start of a chunk
+        ("I'VE", "I|'|VE"),
+        ("a!'s", "a|!'|s"),
+    ]
+    for i in range(len(cases)):
+        var got = String("")
+        var chunks = split_gpt2_chunks(String(cases[i][0]), "smollm")
+        for c in range(len(chunks)):
+            got += ("|" if c > 0 else "") + chunks[c]
+        assert_equal(got, String(cases[i][1]))
+
     assert_equal(decode_gpt2_piece("\u0120hello\u010a\u010d\u0109"), " hello\n\r\t")
     assert_equal(decode_gpt2_piece("\u00c3\u00a9"), "é")
     print("  ✓ SmolLM2 pre-tokenizer & full GPT-2 byte decode passed")
