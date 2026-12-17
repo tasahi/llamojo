@@ -274,8 +274,138 @@ def get_gpt2_byte_table() -> List[String]:
     return t^
 
 
-def split_gpt2_chunks(text: String) -> List[String]:
-    """ Split raw UTF-8 text into pre-tokenization chunks following GPT-2 regex rules."""
+@always_inline
+def _is_ascii_letter(b: UInt8) -> Bool:
+    """ Return True if `b` is an ASCII letter."""
+    return (b >= 65 and b <= 90) or (b >= 97 and b <= 122)
+
+
+@always_inline
+def _is_ascii_digit(b: UInt8) -> Bool:
+    """ Return True if `b` is an ASCII digit."""
+    return b >= 48 and b <= 57
+
+
+@always_inline
+def _to_lower_ascii(b: UInt8) -> UInt8:
+    """ Convert uppercase ASCII letter to lowercase."""
+    if b >= 65 and b <= 90:
+        return b + 32
+    return b
+
+
+def _match_contraction(text: String, i: Int, n: Int) -> Int:
+    """ Return contraction byte length (2 or 3) at `i` if `'s|'t|'re|'ve|'m|'ll|'d`, else 0."""
+    var ptr = text.unsafe_ptr()
+    if i >= n or ptr[unsafe_offset=i] != 39:
+        return 0
+    if i + 1 < n:
+        var c1 = _to_lower_ascii(ptr[unsafe_offset=i + 1])
+        if c1 == 115 or c1 == 116 or c1 == 109 or c1 == 100:  # 's, 't, 'm, 'd
+            return 2
+        if i + 2 < n:
+            var c2 = _to_lower_ascii(ptr[unsafe_offset=i + 2])
+            if (c1 == 114 and c2 == 101) or (c1 == 118 and c2 == 101) or (c1 == 108 and c2 == 108):
+                return 3  # 're, 've, 'll
+    return 0
+
+
+def _split_smollm_chunks(text: String) -> List[String]:
+    """ Split raw UTF-8 text into pre-tokenization chunks following SmolLM2 (`pre="smollm"`) rules."""
+    var chunks = List[String]()
+    var n = text.byte_length()
+    var i = 0
+    var ptr = text.unsafe_ptr()
+
+    while i < n:
+        var b = ptr[unsafe_offset=i]
+        # 1. Individual digit (\p{N})
+        if _is_ascii_digit(b):
+            chunks.append(String(text[byte=i:i + 1]))
+            i += 1
+            continue
+
+        # 2. Contractions ('s, 't, 're, 've, 'm, 'll, 'd)
+        var clen = _match_contraction(text, i, n)
+        if clen > 0:
+            chunks.append(String(text[byte=i:i + clen]))
+            i += clen
+            continue
+
+        # 3. Newline / CR runs (with trailing spaces)
+        if b == 13 or b == 10:
+            var start = i
+            while i < n and (ptr[unsafe_offset=i] == 13 or ptr[unsafe_offset=i] == 10):
+                i += 1
+            var sp_start = i
+            while i < n and (ptr[unsafe_offset=i] == 32 or ptr[unsafe_offset=i] == 9):
+                i += 1
+            if i < n and (i - sp_start) > 0:
+                var next_b = ptr[unsafe_offset=i]
+                if _is_ascii_letter(next_b) or next_b >= 128:
+                    i -= 1
+            chunks.append(String(text[byte=start:i]))
+            continue
+
+        # 4. Leading space + word, or whitespace run
+        if b == 32 or b == 9:
+            if b == 32 and i + 1 < n:
+                var next_b = ptr[unsafe_offset=i + 1]
+                if _is_ascii_letter(next_b) or next_b >= 128:
+                    var start = i
+                    i += 1
+                    while i < n and (_is_ascii_letter(ptr[unsafe_offset=i]) or ptr[unsafe_offset=i] >= 128):
+                        i += 1
+                    chunks.append(String(text[byte=start:i]))
+                    continue
+                if not _is_ascii_digit(next_b) and next_b != 32 and next_b != 9 and next_b != 10 and next_b != 13:
+                    var start = i
+                    i += 1
+                    while i < n:
+                        var cb = ptr[unsafe_offset=i]
+                        if _is_ascii_letter(cb) or _is_ascii_digit(cb) or cb >= 128 or cb == 32 or cb == 9 or cb == 10 or cb == 13:
+                            break
+                        if _match_contraction(text, i, n) > 0:
+                            break
+                        i += 1
+                    chunks.append(String(text[byte=start:i]))
+                    continue
+            var start = i
+            while i < n and (ptr[unsafe_offset=i] == 32 or ptr[unsafe_offset=i] == 9):
+                if i + 1 < n and ptr[unsafe_offset=i] == 32 and (_is_ascii_letter(ptr[unsafe_offset=i + 1]) or ptr[unsafe_offset=i + 1] >= 128):
+                    if i > start:
+                        break
+                i += 1
+            chunks.append(String(text[byte=start:i]))
+            continue
+
+        # 5. Word (\p{L}+, including UTF-8 multi-byte letters)
+        if _is_ascii_letter(b) or b >= 128:
+            var start = i
+            while i < n and (_is_ascii_letter(ptr[unsafe_offset=i]) or ptr[unsafe_offset=i] >= 128):
+                i += 1
+            chunks.append(String(text[byte=start:i]))
+            continue
+
+        # 6. Punctuation / symbols
+        var start = i
+        i += 1
+        while i < n:
+            var cb = ptr[unsafe_offset=i]
+            if _is_ascii_letter(cb) or _is_ascii_digit(cb) or cb >= 128 or cb == 32 or cb == 9 or cb == 10 or cb == 13:
+                break
+            if _match_contraction(text, i, n) > 0:
+                break
+            i += 1
+        chunks.append(String(text[byte=start:i]))
+
+    return chunks^
+
+
+def split_gpt2_chunks(text: String, pre_type: String = "") -> List[String]:
+    """ Split raw UTF-8 text into pre-tokenization chunks following GPT-2 or SmolLM regex rules."""
+    if pre_type == "smollm":
+        return _split_smollm_chunks(text)
     var chunks = List[String]()
     var n = text.byte_length()
     var i = 0
@@ -374,7 +504,7 @@ def tokenize_gpt2_bpe(
         return tokens^
 
     var byte_table = get_gpt2_byte_table()
-    var chunks = split_gpt2_chunks(text)
+    var chunks = split_gpt2_chunks(text, vocab[].pre_type)
 
     for c_idx in range(len(chunks)):
         var chunk = chunks[c_idx]
@@ -420,4 +550,38 @@ def tokenize_gpt2_bpe(
                 tokens.append(tid)
 
     return tokens^
+
+
+def decode_gpt2_piece(s: String) -> String:
+    """ Decode a GPT-2 byte-level BPE piece back into raw UTF-8 bytes."""
+    var slen = s.byte_length()
+    if slen == 0:
+        return s
+    var ptr = s.unsafe_ptr()
+    var out_bytes = List[UInt8]()
+    var i = 0
+    while i < slen:
+        var b0 = ptr[unsafe_offset=i]
+        if b0 < 0x80:
+            out_bytes.append(b0)
+            i += 1
+        elif (b0 & 0xE0) == 0xC0 and i + 1 < slen:
+            var b1 = ptr[unsafe_offset=i + 1]
+            var cp = (Int(b0 & 0x1F) << 6) | Int(b1 & 0x3F)
+            if cp >= 0x0100 and cp <= 0x0120:
+                out_bytes.append(UInt8(cp - 0x0100))
+            elif cp >= 0x0121 and cp <= 0x0142:
+                out_bytes.append(UInt8(0x7F + (cp - 0x0121)))
+            elif cp == 0x0143:
+                out_bytes.append(UInt8(0xAD))
+            elif (cp >= 0x00A1 and cp <= 0x00AC) or (cp >= 0x00AE and cp <= 0x00FF):
+                out_bytes.append(UInt8(cp))
+            else:
+                out_bytes.append(b0)
+                out_bytes.append(b1)
+            i += 2
+        else:
+            out_bytes.append(b0)
+            i += 1
+    return String(unsafe_from_utf8=Span(unsafe_ptr=out_bytes.unsafe_ptr(), length=len(out_bytes)))
 

@@ -2,7 +2,7 @@
 type: design
 title: "Implementation Plan: Adapting llamojo for Fine-Tuned SmolLM2-360M & RLVR Rollouts"
 description: "Detailed gap analysis, GGUF/tokenizer parity specification, in-memory FP32 weight binding, prefix-shared KV cache design, and phased roadmap for running post-Step 0 SFT SmolLM2-360M in llamojo."
-status: proposed
+status: in-progress
 tags: [smollm2, rlvr, sft, gguf, tokenizer, kv-cache, weight-sharing, quantization, mojo, architecture-plan]
 timestamp: 2026-12-17T14:05:00Z
 ---
@@ -68,8 +68,8 @@ flowchart LR
 | **Dense GQA & SwiGLU Forward** | **Ready** | [`src/llamojo/backend/models.mojo`](../src/llamojo/backend/models.mojo), [`models_batch.mojo`](../src/llamojo/backend/models_batch.mojo) | None for single-sequence forward; needs `seq_id` KV indexing for batched rollouts |
 | **Attention & Norm/RoPE Kernels** | **Ready** | [`src/llamojo/backend/kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`kernels_norm_rope.mojo`](../src/llamojo/backend/kernels_norm_rope.mojo) | Supports `apply_rope_norm` (`rope_type=0`) and `apply_rope_neox` (`rope_type=2`) |
 | **Tied Embeddings Fallback** | **Ready** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo#L153-L162) | Already aliases `output_weight = token_embd` when `output.weight` is absent |
-| **GGUF Converter & Writer** | **Extend** | [`python/llamojo/convert.py`](../python/llamojo/convert.py), [`src/llamojo/gguf.mojo`](../src/llamojo/gguf.mojo) | Export full `tokenizer.json` metadata, respect `tie_word_embeddings`, add full Mojo FP32 writer |
-| **SmolLM2 Tokenizer** | **Extend** | [`src/llamojo/vocab_gpt2.mojo`](../src/llamojo/vocab_gpt2.mojo), [`src/llamojo/vocab.mojo`](../src/llamojo/vocab.mojo) | Add `pre="smollm"` single-digit/contraction splitting & full 256-entry inverse byte decode |
+| **GGUF Converter & Writer** | **Completed** | [`python/llamojo/convert.py`](../python/llamojo/convert.py), [`src/llamojo/gguf.mojo`](../src/llamojo/gguf.mojo) | `_extract_hf_tokenizer_metadata`, `tie_word_embeddings`, `rope_layout`, `gguf_write_fp32_model` |
+| **SmolLM2 Tokenizer** | **Completed** | [`src/llamojo/vocab_gpt2.mojo`](../src/llamojo/vocab_gpt2.mojo), [`src/llamojo/vocab.mojo`](../src/llamojo/vocab.mojo) | `_split_smollm_chunks`, `decode_gpt2_piece`, `llama_vocab.pre_type` |
 | **In-Memory FP32 Weight Binding** | **New** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo) | Non-owning `llama_model_from_memory` + `rebind` for bit-identical $\pi_\theta$ / $\pi_{\text{old}}$ |
 | **Log-Prob Scoring & Python ABI** | **Fix / New** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`_lib.py`](../python/llamojo/_lib.py) | Fused `log_softmax + gather`, `n_batch` guard, fix `last_idx = n - 1` & `llama_init_from_model` ABI |
 | **Prefix-Shared KV Cache** | **Extend** | [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`models.mojo`](../src/llamojo/backend/models.mojo) | Wire `seq_id` / `seq_cp` bitmask or slot table into `forward_layer_dense` & `forward_dense_batch` |
@@ -79,8 +79,9 @@ flowchart LR
 
 ## 3. Phased Implementation Roadmap
 
-### Phase 1: Complete Post-SFT GGUF Export & Tokenizer Metadata
+### Phase 1: Complete Post-SFT GGUF Export & Tokenizer Metadata *(Completed & Verified)*
 **Targets:** [`python/llamojo/convert.py`](../python/llamojo/convert.py), [`src/llamojo/gguf.mojo`](../src/llamojo/gguf.mojo)
+**Verified by:** `tests/test_gguf.mojo` (`test_gguf_write_fp32_model_roundtrip`), `tests/test_safetensors_interop.py` (`test_smollm2_tied_embeddings_and_tokenizer_metadata`).
 
 1. **Upgrade `convert_safetensors_to_gguf` in `python/llamojo/convert.py`:**
    - Parse `tokenizer.json`, `tokenizer_config.json`, and `special_tokens_map.json` (when present in `model_dir`) instead of emitting dummy `tok_i` placeholders:
@@ -98,8 +99,9 @@ flowchart LR
 
 ---
 
-### Phase 2: Exact SmolLM2 Tokenizer Parity (`pre = "smollm"`)
+### Phase 2: Exact SmolLM2 Tokenizer Parity (`pre = "smollm"`) *(Completed & Verified)*
 **Targets:** [`src/llamojo/vocab_gpt2.mojo`](../src/llamojo/vocab_gpt2.mojo), [`src/llamojo/vocab.mojo`](../src/llamojo/vocab.mojo)
+**Verified by:** `tests/test_vocab_sampler.mojo` (`test_smollm2_pretokenizer_and_byte_decode`).
 
 1. **Parse `tokenizer.ggml.pre` in `src/llamojo/vocab.mojo`:**
    - Store `var pre_type: String` on `llama_vocab` (default `""`, populated from `gguf.get_string("tokenizer.ggml.pre", "")`).

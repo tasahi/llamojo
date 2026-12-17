@@ -446,6 +446,27 @@ def test_mmbert_special_token_splitter_and_framing() raises:
     vocab.unsafe_free()
     print("  ✓ Special token pre-splitter, longest-match & encoder framing test passed")
 
+def test_smollm2_pretokenizer_and_byte_decode() raises:
+    from llamojo.vocab_gpt2 import split_gpt2_chunks, decode_gpt2_piece
+    print("Testing SmolLM2 (pre='smollm') single-digit splitting, contractions & byte decode...")
+
+    var num_chunks = split_gpt2_chunks("148", "smollm")
+    assert_equal(len(num_chunks), 3)
+    assert_equal(num_chunks[0], "1")
+    assert_equal(num_chunks[1], "4")
+    assert_equal(num_chunks[2], "8")
+
+    var con_chunks = split_gpt2_chunks("don't it's", "smollm")
+    assert_equal(len(con_chunks), 4)
+    assert_equal(con_chunks[0], "don")
+    assert_equal(con_chunks[1], "'t")
+    assert_equal(con_chunks[2], " it")
+    assert_equal(con_chunks[3], "'s")
+
+    assert_equal(decode_gpt2_piece("\u0120hello\u010a\u010d\u0109"), " hello\n\r\t")
+    assert_equal(decode_gpt2_piece("\u00c3\u00a9"), "é")
+    print("  ✓ SmolLM2 pre-tokenizer & full GPT-2 byte decode passed")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 4, 5 & 7 Test Suite (Vocab, Sampler, SPM Unigram)")
@@ -455,6 +476,7 @@ def main() raises:
     test_gpt2_bpe_module()
     test_gemma_mmbert_bpe_module()
     test_mmbert_special_token_splitter_and_framing()
+    test_smollm2_pretokenizer_and_byte_decode()
     test_sampler_chain()
     test_quantization_kernels()
     test_full_metadata_quantization()

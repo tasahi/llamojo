@@ -20,7 +20,7 @@ from std.memory.alloc import unsafe_alloc
 
 from .types import llama_token, null_ptr, GGUFValueType
 from .gguf import GGUFContext
-from .vocab_gpt2 import get_gpt2_byte_table, split_gpt2_chunks, tokenize_gpt2_bpe
+from .vocab_gpt2 import get_gpt2_byte_table, split_gpt2_chunks, tokenize_gpt2_bpe, decode_gpt2_piece
 from .vocab_gemma import (
     _SpmSymbol,
     _SpmBigram,
@@ -50,6 +50,7 @@ struct llama_vocab(Movable):
     var add_bos: Bool
     var add_eos: Bool
     var add_space_prefix: Bool
+    var pre_type: String
     var metaspace_split: Bool  # HF Metaspace(split=True): BPE runs per "▁"-prefixed word (mmBERT)
     var bos_id: llama_token
     var eos_id: llama_token
@@ -72,6 +73,7 @@ struct llama_vocab(Movable):
         self.add_bos = True
         self.add_eos = False
         self.add_space_prefix = True
+        self.pre_type = ""
         self.metaspace_split = False
         self.bos_id = 1
         self.eos_id = 2
@@ -161,7 +163,8 @@ struct llama_vocab(Movable):
         # Gemma-2 tokenizer.json): prefix "▁" when missing, split before every "▁" and run
         # BPE inside each word. Opt-in through the GGUF key so other Gemma vocabularies keep
         # their whole-span merging.
-        self.metaspace_split = gguf.get_string("tokenizer.ggml.pre", "") == "metaspace"
+        self.pre_type = gguf.get_string("tokenizer.ggml.pre", "")
+        self.metaspace_split = self.pre_type == "metaspace"
 
         var default_add_eos = False
         if (
@@ -288,40 +291,9 @@ struct llama_vocab(Movable):
             var rem_ptr = s.unsafe_ptr().unsafe_offset(3)
             return " " + String(unsafe_from_utf8=Span(unsafe_ptr=rem_ptr, length=rem_len))
 
-        # Translate GPT-2 space (\u0120: 0xc4, 0xa0) to ASCII space
-        # Translate GPT-2 newline (\u010a: 0xc4, 0x8a) to ASCII newline
-        # Translate GPT-2 tab (\u0109: 0xc4, 0x89) to ASCII tab
-        var slen = s.byte_length()
-        var s_ptr = s.unsafe_ptr()
-        var has_special_bytes = False
-        for i in range(slen - 1):
-            if s_ptr[unsafe_offset=i] == 0xC4:
-                var b2 = s_ptr[unsafe_offset=i + 1]
-                if b2 == 0xA0 or b2 == 0x8A or b2 == 0x89:
-                    has_special_bytes = True
-                    break
-
-        if has_special_bytes:
-            var out_bytes = List[UInt8]()
-            var idx = 0
-            while idx < slen:
-                if idx < slen - 1 and s_ptr[unsafe_offset=idx] == 0xC4:
-                    var b2 = s_ptr[unsafe_offset=idx + 1]
-                    if b2 == 0xA0: # Ġ -> ' '
-                        out_bytes.append(UInt8(32))
-                        idx += 2
-                        continue
-                    elif b2 == 0x8A: # Ċ -> '\n'
-                        out_bytes.append(UInt8(10))
-                        idx += 2
-                        continue
-                    elif b2 == 0x89: # ĉ -> '\t'
-                        out_bytes.append(UInt8(9))
-                        idx += 2
-                        continue
-                out_bytes.append(s_ptr[unsafe_offset=idx])
-                idx += 1
-            return String(unsafe_from_utf8=Span(unsafe_ptr=out_bytes.unsafe_ptr(), length=len(out_bytes)))
+        # Decode GPT-2 byte-level BPE pieces (full 256-entry inverse byte table)
+        if self.model_type == "gpt2" or self.vocab_type == VOCAB_TYPE_BPE:
+            return decode_gpt2_piece(s)
 
         return s
 
