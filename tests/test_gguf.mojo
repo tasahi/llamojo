@@ -2,6 +2,7 @@
 
 from std.testing import assert_true, assert_equal, assert_almost_equal
 from llamojo import (
+    GGUFValueType,
     GGMLType,
     ggml_type_size,
     ggml_block_size,
@@ -9,10 +10,15 @@ from llamojo import (
     ggml_type_name,
     f16_to_f32,
     bf16_to_f32,
+    GGUFValue,
+    GGUFFP32Tensor,
     gguf_load_from_file,
+    gguf_write_fp32_model,
     write_synthetic_gguf,
     free_matrix,
 )
+from std.collections import Dict
+from std.memory.alloc import unsafe_alloc
 
 def test_ggml_types_and_sizes() raises:
     print("Testing GGMLType block sizes and byte calculations...")
@@ -124,6 +130,66 @@ def test_gguf_mmap_and_heap_loader() raises:
     ctx_heap.free()
     print("  ✓ GGUF v3 mmap & heap loader verified")
 
+def test_gguf_write_fp32_model_roundtrip() raises:
+    var out_path = "/tmp/llamojo_test_fp32_writer.gguf"
+    var meta = Dict[String, GGUFValue]()
+    meta["general.architecture"] = GGUFValue.from_string("llama")
+    meta["general.name"] = GGUFValue.from_string("smollm2-fp32-roundtrip")
+    meta["llama.embedding_length"] = GGUFValue.from_int(GGUFValueType.UINT32, 4)
+    meta["llama.rope.freq_base"] = GGUFValue.from_float(GGUFValueType.FLOAT32, 100000.0)
+    meta["tokenizer.ggml.add_bos_token"] = GGUFValue.from_bool(False)
+
+    var tok_val = GGUFValue()
+    tok_val.vtype = GGUFValueType.ARRAY
+    tok_val.arr_type = GGUFValueType.STRING
+    tok_val.str_arr.append("<|endoftext|>")
+    tok_val.str_arr.append("hello")
+    meta["tokenizer.ggml.tokens"] = tok_val^
+
+    var tt_val = GGUFValue()
+    tt_val.vtype = GGUFValueType.ARRAY
+    tt_val.arr_type = GGUFValueType.INT32
+    tt_val.int_arr.append(3)
+    tt_val.int_arr.append(1)
+    meta["tokenizer.ggml.token_type"] = tt_val^
+
+    var w0 = unsafe_alloc[Float32](8)
+    for i in range(8):
+        w0[unsafe_offset=i] = Float32(i + 1) * 0.5
+    var w1 = unsafe_alloc[Float32](4)
+    for i in range(4):
+        w1[unsafe_offset=i] = Float32(10 + i)
+
+    var d0 = List[UInt64]()
+    d0.append(4)
+    d0.append(2)
+    var d1 = List[UInt64]()
+    d1.append(4)
+
+    var tensors = List[GGUFFP32Tensor]()
+    tensors.append(GGUFFP32Tensor("token_embd.weight", d0^, w0))
+    tensors.append(GGUFFP32Tensor("output_norm.weight", d1^, w1))
+
+    gguf_write_fp32_model(out_path, meta, tensors)
+    w0.unsafe_free()
+    w1.unsafe_free()
+
+    var ctx = gguf_load_from_file(out_path, use_mmap=True, check_tensors=True)
+    assert_equal(ctx.get_string("general.architecture"), "llama")
+    assert_equal(ctx.get_string("general.name"), "smollm2-fp32-roundtrip")
+    assert_equal(ctx.get_int("llama.embedding_length"), 4)
+    assert_almost_equal(ctx.get_float("llama.rope.freq_base"), Float32(100000.0), atol=1e-4)
+    assert_true(not ctx.get_bool("tokenizer.ggml.add_bos_token", True))
+
+    var t0 = ctx.get_tensor("token_embd.weight").as_matrix()
+    assert_almost_equal(t0[0], Float32(0.5), atol=1e-6)
+    assert_almost_equal(t0[7], Float32(4.0), atol=1e-6)
+    var t1 = ctx.get_tensor("output_norm.weight").as_matrix()
+    assert_almost_equal(t1[0], Float32(10.0), atol=1e-6)
+    assert_almost_equal(t1[3], Float32(13.0), atol=1e-6)
+    ctx.free()
+    print("  ✓ GGUF v3 FP32 writer round-trip verified")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 1 GGUF & Type Tests")
@@ -131,5 +197,6 @@ def main() raises:
     test_ggml_types_and_sizes()
     test_f16_and_bf16_conversions()
     test_gguf_mmap_and_heap_loader()
+    test_gguf_write_fp32_model_roundtrip()
     print("All GGUF tests passed! ✓")
 

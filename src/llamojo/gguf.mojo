@@ -726,6 +726,171 @@ def _append_string(mut buf: List[UInt8], s: String):
     for i in range(blen):
         buf.append(ptr[unsafe_offset=i])
 
+@always_inline
+def _append_u8(mut buf: List[UInt8], v: UInt8):
+    buf.append(v)
+
+@always_inline
+def _append_i8(mut buf: List[UInt8], v: Int8):
+    buf.append(bitcast[DType.uint8](v))
+
+@always_inline
+def _append_u16(mut buf: List[UInt8], v: UInt16):
+    buf.append(UInt8(v & 0xFF))
+    buf.append(UInt8((v >> 8) & 0xFF))
+
+@always_inline
+def _append_i16(mut buf: List[UInt8], v: Int16):
+    _append_u16(buf, bitcast[DType.uint16](v))
+
+@always_inline
+def _append_i32(mut buf: List[UInt8], v: Int32):
+    _append_u32(buf, bitcast[DType.uint32](v))
+
+@always_inline
+def _append_i64(mut buf: List[UInt8], v: Int64):
+    _append_u64(buf, bitcast[DType.uint64](v))
+
+@always_inline
+def _append_f64(mut buf: List[UInt8], v: Float64):
+    _append_u64(buf, bitcast[DType.uint64](v))
+
+def serialize_gguf_value(mut buf: List[UInt8], v: GGUFValue):
+    """ Serialize a `GGUFValue` (type tag + payload) into `buf`."""
+    _append_u32(buf, v.vtype)
+    if v.vtype == GGUFValueType.UINT8:
+        _append_u8(buf, UInt8(v.int_val))
+    elif v.vtype == GGUFValueType.INT8:
+        _append_i8(buf, Int8(v.int_val))
+    elif v.vtype == GGUFValueType.UINT16:
+        _append_u16(buf, UInt16(v.int_val))
+    elif v.vtype == GGUFValueType.INT16:
+        _append_i16(buf, Int16(v.int_val))
+    elif v.vtype == GGUFValueType.UINT32:
+        _append_u32(buf, UInt32(v.int_val))
+    elif v.vtype == GGUFValueType.INT32:
+        _append_i32(buf, Int32(v.int_val))
+    elif v.vtype == GGUFValueType.FLOAT32:
+        _append_f32(buf, Float32(v.float_val))
+    elif v.vtype == GGUFValueType.BOOL:
+        _append_u8(buf, UInt8(1) if v.bool_val else UInt8(0))
+    elif v.vtype == GGUFValueType.STRING:
+        _append_string(buf, v.str_val)
+    elif v.vtype == GGUFValueType.UINT64:
+        _append_u64(buf, UInt64(v.int_val))
+    elif v.vtype == GGUFValueType.INT64:
+        _append_i64(buf, v.int_val)
+    elif v.vtype == GGUFValueType.FLOAT64:
+        _append_f64(buf, v.float_val)
+    elif v.vtype == GGUFValueType.ARRAY:
+        var at = v.arr_type
+        _append_u32(buf, at)
+        if at == GGUFValueType.STRING:
+            var n = len(v.str_arr)
+            _append_u64(buf, UInt64(n))
+            for i in range(n):
+                _append_string(buf, v.str_arr[i])
+        elif at == GGUFValueType.FLOAT32:
+            var n = len(v.float_arr)
+            _append_u64(buf, UInt64(n))
+            for i in range(n):
+                _append_f32(buf, v.float_arr[i])
+        else:
+            var n = len(v.int_arr)
+            _append_u64(buf, UInt64(n))
+            for i in range(n):
+                if at == GGUFValueType.INT32:
+                    _append_i32(buf, Int32(v.int_arr[i]))
+                elif at == GGUFValueType.UINT32:
+                    _append_u32(buf, UInt32(v.int_arr[i]))
+                elif at == GGUFValueType.INT16:
+                    _append_i16(buf, Int16(v.int_arr[i]))
+                elif at == GGUFValueType.UINT16:
+                    _append_u16(buf, UInt16(v.int_arr[i]))
+                elif at == GGUFValueType.INT8:
+                    _append_i8(buf, Int8(v.int_arr[i]))
+                elif at == GGUFValueType.UINT8:
+                    _append_u8(buf, UInt8(v.int_arr[i]))
+                else:
+                    _append_i64(buf, v.int_arr[i])
+
+struct GGUFFP32Tensor(Copyable, Movable):
+    """ Non-owning descriptor for an FP32 tensor to serialize via `gguf_write_fp32_model`."""
+    var name: String
+    var dims: List[UInt64]
+    var data_ptr: BufferPtrFloat32
+    var n_elements: UInt64
+
+    def __init__(
+        out self,
+        name: String,
+        var dims: List[UInt64],
+        data_ptr: BufferPtrFloat32,
+    ):
+        self.name = name
+        var ne: UInt64 = 1
+        for i in range(len(dims)):
+            ne *= dims[i]
+        self.dims = dims^
+        self.data_ptr = data_ptr
+        self.n_elements = ne
+
+def gguf_write_fp32_model(
+    path: String,
+    metadata: Dict[String, GGUFValue],
+    tensors: List[GGUFFP32Tensor],
+) raises:
+    """ Write a complete spec-compliant GGUF v3 FP32 model file from metadata and FP32 tensor pointers."""
+    var buf = List[UInt8]()
+    _append_u32(buf, GGUF_MAGIC)
+    _append_u32(buf, GGUF_VERSION)
+    _append_u64(buf, UInt64(len(tensors)))
+    _append_u64(buf, UInt64(len(metadata)))
+
+    for item in metadata.items():
+        _append_string(buf, item.key)
+        serialize_gguf_value(buf, item.value)
+
+    var cur_off: UInt64 = 0
+    var offsets = List[UInt64]()
+    for i in range(len(tensors)):
+        ref t = tensors[i]
+        var aligned_off = align_offset(cur_off, GGUF_DEFAULT_ALIGNMENT)
+        offsets.append(aligned_off)
+        var t_bytes = t.n_elements * 4
+        cur_off = aligned_off + t_bytes
+
+    for i in range(len(tensors)):
+        ref t = tensors[i]
+        _append_string(buf, t.name)
+        _append_u32(buf, UInt32(len(t.dims)))
+        for d in range(len(t.dims)):
+            _append_u64(buf, t.dims[d])
+        _append_u32(buf, GGMLType.F32)
+        _append_u64(buf, offsets[i])
+
+    var data_start = align_offset(UInt64(len(buf)), GGUF_DEFAULT_ALIGNMENT)
+    while UInt64(len(buf)) < data_start:
+        buf.append(UInt8(0))
+
+    with open(path, "w") as f:
+        f.write_bytes(buf)
+        var written: UInt64 = 0
+        for i in range(len(tensors)):
+            ref t = tensors[i]
+            var target_off = offsets[i]
+            if written < target_off:
+                var pad_len = Int(target_off - written)
+                var pad = List[UInt8]()
+                for _ in range(pad_len):
+                    pad.append(UInt8(0))
+                f.write_bytes(pad)
+                written = target_off
+            var byte_len = Int(t.n_elements * 4)
+            var raw_ptr = t.data_ptr.unsafe_bitcast[UInt8]()
+            f.write(String(unsafe_from_utf8=Span(unsafe_ptr=raw_ptr, length=byte_len)))
+            written += UInt64(byte_len)
+
 def write_synthetic_gguf(
     path: String,
     arch: String = "llama",

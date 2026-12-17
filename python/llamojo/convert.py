@@ -50,11 +50,196 @@ def _pack_str(s: str) -> bytes:
     return struct.pack("<Q", len(encoded)) + encoded
 
 
+def _pack_str_array(items: List[str]) -> bytes:
+    """ Serialize a list of strings as a GGUF_TYPE_ARRAY of GGUF_TYPE_STRING."""
+    buf = bytearray()
+    buf.extend(struct.pack("<I", GGUF_TYPE_STRING))
+    buf.extend(struct.pack("<Q", len(items)))
+    for s in items:
+        buf.extend(_pack_str(s))
+    return bytes(buf)
+
+
+def _pack_i32_array(items: List[int]) -> bytes:
+    """ Serialize a list of ints as a GGUF_TYPE_ARRAY of GGUF_TYPE_INT32."""
+    buf = bytearray()
+    buf.extend(struct.pack("<I", GGUF_TYPE_INT32))
+    buf.extend(struct.pack("<Q", len(items)))
+    for v in items:
+        buf.extend(struct.pack("<i", int(v)))
+    return bytes(buf)
+
+
+def _resolve_token_id(
+    tok_val: Any,
+    token_to_id: Dict[str, int],
+) -> Optional[int]:
+    """ Resolve a token string or `{"content": ...}` dict to its integer ID."""
+    if tok_val is None:
+        return None
+    if isinstance(tok_val, dict):
+        tok_val = tok_val.get("content")
+    if isinstance(tok_val, str) and tok_val in token_to_id:
+        return token_to_id[tok_val]
+    return None
+
+
+def _has_individual_digits_pretokenizer(pre_tok: Any) -> bool:
+    """ Return True if a Hugging Face `tokenizer.json` pre_tokenizer splits individual digits."""
+    if not isinstance(pre_tok, dict):
+        return False
+    if pre_tok.get("type") == "Digits" and pre_tok.get("individual_digits", False):
+        return True
+    for sub in pre_tok.get("pretokenizers", []):
+        if _has_individual_digits_pretokenizer(sub):
+            return True
+    return False
+
+
+def _extract_hf_tokenizer_metadata(
+    model_dir: str,
+    cfg: Dict[str, Any],
+    vocab_size: int,
+    custom_tokens: Optional[List[str]],
+) -> Dict[str, Any]:
+    """ Extract GGUF tokenizer metadata from `tokenizer.json` and `tokenizer_config.json`."""
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+    special_map_path = os.path.join(model_dir, "special_tokens_map.json")
+
+    tok_json: Optional[Dict[str, Any]] = None
+    if os.path.isfile(tok_json_path):
+        with open(tok_json_path, "r", encoding="utf-8") as f:
+            tok_json = json.load(f)
+
+    tok_cfg: Dict[str, Any] = {}
+    if os.path.isfile(tok_cfg_path):
+        with open(tok_cfg_path, "r", encoding="utf-8") as f:
+            tok_cfg = json.load(f)
+
+    special_map: Dict[str, Any] = {}
+    if os.path.isfile(special_map_path):
+        with open(special_map_path, "r", encoding="utf-8") as f:
+            special_map = json.load(f)
+
+    if tok_json is None and custom_tokens is None:
+        return {
+            "tokens": [f"tok_{i}" for i in range(vocab_size)],
+            "merges": [],
+            "token_types": None,
+            "tokenizer_model": None,
+            "pre_type": None,
+            "add_bos_token": None,
+            "add_space_prefix": None,
+            "bos_token_id": cfg.get("bos_token_id"),
+            "eos_token_id": cfg.get("eos_token_id"),
+            "unk_token_id": cfg.get("unk_token_id"),
+            "pad_token_id": cfg.get("pad_token_id"),
+            "chat_template": None,
+        }
+
+    if custom_tokens is not None:
+        tokens = list(custom_tokens)
+        token_to_id = {t: i for i, t in enumerate(tokens)}
+        merges: List[str] = []
+        token_types: Optional[List[int]] = None
+        tokenizer_model: Optional[str] = None
+        pre_type: Optional[str] = None
+    else:
+        assert tok_json is not None
+        model_sec = tok_json.get("model", {})
+        vocab_map: Dict[str, int] = model_sec.get("vocab", {})
+        added_tokens: List[Dict[str, Any]] = tok_json.get("added_tokens", [])
+
+        max_id = max(vocab_map.values()) if vocab_map else -1
+        for at in added_tokens:
+            if isinstance(at.get("id"), int) and at["id"] > max_id:
+                max_id = at["id"]
+        total_vocab = max(vocab_size, max_id + 1)
+
+        tokens = [f"tok_{i}" for i in range(total_vocab)]
+        token_types = [1] * total_vocab  # 1 = NORMAL
+        token_to_id = {}
+
+        for tok_str, tid in vocab_map.items():
+            if 0 <= tid < total_vocab:
+                tokens[tid] = tok_str
+                token_to_id[tok_str] = tid
+
+        for at in added_tokens:
+            tid = at.get("id")
+            content = at.get("content")
+            if isinstance(tid, int) and 0 <= tid < total_vocab and isinstance(content, str):
+                tokens[tid] = content
+                token_to_id[content] = tid
+                token_types[tid] = 3 if at.get("special", False) else 4
+
+        raw_merges = model_sec.get("merges", [])
+        merges = []
+        for m in raw_merges:
+            if isinstance(m, str):
+                merges.append(m)
+            elif isinstance(m, (list, tuple)) and len(m) == 2:
+                merges.append(f"{m[0]} {m[1]}")
+
+        pre_tok = tok_json.get("pre_tokenizer") or {}
+        dec = tok_json.get("decoder") or {}
+        is_bpe = model_sec.get("type") == "BPE" or pre_tok.get("type") == "ByteLevel" or dec.get("type") == "ByteLevel"
+        tokenizer_model = "gpt2" if is_bpe else "llama"
+
+        name_hint = f"{cfg.get('_name_or_path', '')} {cfg.get('model_type', '')}".lower()
+        if _has_individual_digits_pretokenizer(pre_tok) or "smollm" in name_hint:
+            pre_type = "smollm"
+        else:
+            pre_type = None
+
+    add_bos_default = False if tokenizer_model == "gpt2" else True
+    add_space_default = False if tokenizer_model == "gpt2" else True
+    add_bos_token = tok_cfg.get("add_bos_token", add_bos_default) if (tok_cfg or tokenizer_model) else None
+    add_space_prefix = tok_cfg.get("add_prefix_space", add_space_default) if (tok_cfg or tokenizer_model) else None
+
+    bos_id = cfg.get("bos_token_id")
+    if bos_id is None:
+        bos_id = _resolve_token_id(tok_cfg.get("bos_token") or special_map.get("bos_token"), token_to_id)
+
+    eos_id = cfg.get("eos_token_id")
+    if eos_id is None:
+        eos_id = _resolve_token_id(tok_cfg.get("eos_token") or special_map.get("eos_token"), token_to_id)
+
+    unk_id = cfg.get("unk_token_id")
+    if unk_id is None:
+        unk_id = _resolve_token_id(tok_cfg.get("unk_token") or special_map.get("unk_token"), token_to_id)
+
+    pad_id = cfg.get("pad_token_id")
+    if pad_id is None:
+        pad_id = _resolve_token_id(tok_cfg.get("pad_token") or special_map.get("pad_token"), token_to_id)
+
+    chat_template = tok_cfg.get("chat_template")
+    if not isinstance(chat_template, str):
+        chat_template = None
+
+    return {
+        "tokens": tokens,
+        "merges": merges,
+        "token_types": token_types,
+        "tokenizer_model": tokenizer_model,
+        "pre_type": pre_type,
+        "add_bos_token": add_bos_token,
+        "add_space_prefix": add_space_prefix,
+        "bos_token_id": bos_id,
+        "eos_token_id": eos_id,
+        "unk_token_id": unk_id,
+        "pad_token_id": pad_id,
+        "chat_template": chat_template,
+    }
+
+
 def convert_safetensors_to_gguf(
     model_dir: str,
     output_gguf_path: str,
     arch: str = "llama",
     custom_tokens: Optional[List[str]] = None,
+    rope_layout: str = "ggml",
 ) -> str:
     """ Convert Hugging Face safetensors directory + config.json to a runnable GGUF file."""
     model_dir = os.path.abspath(model_dir)
@@ -90,19 +275,28 @@ def convert_safetensors_to_gguf(
         if tensor.dtype != np.float32:
             tensor = tensor.astype(np.float32)
 
-        # Apply RoPE permutation to Q and K projections if needed
-        if "attn_q.weight" in gguf_name or "attn_k.weight" in gguf_name:
+        # Apply RoPE permutation to Q and K projections if using GGML layout
+        if rope_layout == "ggml" and ("attn_q.weight" in gguf_name or "attn_k.weight" in gguf_name):
             heads = n_heads if "attn_q" in gguf_name else n_kv_heads
             tensor = permute_rope_hf_to_ggml(tensor, n_heads=heads, head_dim=head_dim)
 
         gguf_tensors[gguf_name] = tensor
 
-    # Ensure output.weight exists; if tied, copy from token_embd.weight
-    if "output.weight" not in gguf_tensors and "token_embd.weight" in gguf_tensors:
+    # Respect tie_word_embeddings: only duplicate output.weight when embeddings are untied
+    if (
+        "output.weight" not in gguf_tensors
+        and "token_embd.weight" in gguf_tensors
+        and not cfg.get("tie_word_embeddings", False)
+    ):
         gguf_tensors["output.weight"] = gguf_tensors["token_embd.weight"]
 
-    # Vocabulary tokens
-    tokens = custom_tokens or [f"tok_{i}" for i in range(vocab_size)]
+    # Determine effective vocab_size (handles SFT-resized embeddings)
+    if "token_embd.weight" in gguf_tensors:
+        vocab_size = max(vocab_size, int(gguf_tensors["token_embd.weight"].shape[0]))
+
+    tok_meta = _extract_hf_tokenizer_metadata(model_dir, cfg, vocab_size, custom_tokens)
+    tokens = tok_meta["tokens"]
+    vocab_size = len(tokens)
 
     # Assemble GGUF binary
     header_buf = bytearray()
@@ -121,16 +315,36 @@ def convert_safetensors_to_gguf(
         (f"{arch}.attention.head_count", GGUF_TYPE_UINT32, struct.pack("<I", n_heads)),
         (f"{arch}.attention.head_count_kv", GGUF_TYPE_UINT32, struct.pack("<I", n_kv_heads)),
         (f"{arch}.rope.freq_base", GGUF_TYPE_FLOAT32, struct.pack("<f", float(rope_theta))),
+        (f"{arch}.rope.dimension_count", GGUF_TYPE_UINT32, struct.pack("<I", head_dim)),
         (f"{arch}.attention.layer_norm_rms_epsilon", GGUF_TYPE_FLOAT32, struct.pack("<f", float(norm_eps))),
+        (f"{arch}.vocab_size", GGUF_TYPE_UINT32, struct.pack("<I", vocab_size)),
     ]
 
-    # Add tokenizer tokens array
-    tok_buf = bytearray()
-    tok_buf.extend(struct.pack("<I", GGUF_TYPE_STRING))
-    tok_buf.extend(struct.pack("<Q", len(tokens)))
-    for tok in tokens:
-        tok_buf.extend(_pack_str(tok))
-    kv_items.append(("tokenizer.ggml.tokens", GGUF_TYPE_ARRAY, tok_buf))
+    if tok_meta["tokenizer_model"] is not None:
+        kv_items.append(("tokenizer.ggml.model", GGUF_TYPE_STRING, _pack_str(tok_meta["tokenizer_model"])))
+    if tok_meta["pre_type"] is not None:
+        kv_items.append(("tokenizer.ggml.pre", GGUF_TYPE_STRING, _pack_str(tok_meta["pre_type"])))
+
+    kv_items.append(("tokenizer.ggml.tokens", GGUF_TYPE_ARRAY, _pack_str_array(tokens)))
+
+    if tok_meta["token_types"] is not None:
+        kv_items.append(("tokenizer.ggml.token_type", GGUF_TYPE_ARRAY, _pack_i32_array(tok_meta["token_types"])))
+    if tok_meta["merges"]:
+        kv_items.append(("tokenizer.ggml.merges", GGUF_TYPE_ARRAY, _pack_str_array(tok_meta["merges"])))
+    if tok_meta["add_bos_token"] is not None:
+        kv_items.append(("tokenizer.ggml.add_bos_token", GGUF_TYPE_BOOL, struct.pack("<?", bool(tok_meta["add_bos_token"]))))
+    if tok_meta["add_space_prefix"] is not None:
+        kv_items.append(("tokenizer.ggml.add_space_prefix", GGUF_TYPE_BOOL, struct.pack("<?", bool(tok_meta["add_space_prefix"]))))
+    if tok_meta["bos_token_id"] is not None and int(tok_meta["bos_token_id"]) >= 0:
+        kv_items.append(("tokenizer.ggml.bos_token_id", GGUF_TYPE_UINT32, struct.pack("<I", int(tok_meta["bos_token_id"]))))
+    if tok_meta["eos_token_id"] is not None and int(tok_meta["eos_token_id"]) >= 0:
+        kv_items.append(("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, struct.pack("<I", int(tok_meta["eos_token_id"]))))
+    if tok_meta["unk_token_id"] is not None and int(tok_meta["unk_token_id"]) >= 0:
+        kv_items.append(("tokenizer.ggml.unknown_token_id", GGUF_TYPE_UINT32, struct.pack("<I", int(tok_meta["unk_token_id"]))))
+    if tok_meta["pad_token_id"] is not None and int(tok_meta["pad_token_id"]) >= 0:
+        kv_items.append(("tokenizer.ggml.padding_token_id", GGUF_TYPE_UINT32, struct.pack("<I", int(tok_meta["pad_token_id"]))))
+    if tok_meta["chat_template"] is not None:
+        kv_items.append(("tokenizer.chat_template", GGUF_TYPE_STRING, _pack_str(tok_meta["chat_template"])))
 
     header_buf.extend(struct.pack("<Q", len(kv_items)))  # n_kv
 

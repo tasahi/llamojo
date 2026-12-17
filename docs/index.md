@@ -20,6 +20,7 @@ entries:
   - whisper_integration_study.md
   - macro_block_graph_training.md
   - training_gap_analysis.md
+  - smollm2_360m_rlvr_adaptation_plan.md
   - framework_standards_comparison.md
   - interop_and_pluggable_backends_plan.md
   - pytorch_interop_plan.md
@@ -94,6 +95,7 @@ Foundational research into CPU-native deep learning training, activation tapes, 
 | [**Architecture & Implementation Gap Analysis: Training**](./training_gap_analysis.md) | `architecture-decision` | Completed | Analysis of autodiff requirements, backward passes, gradient checkpointing, and AdamW optimizer states. |
 | [**Macro-Block Graph Walkers for Training**](./macro_block_graph_training.md) | `concept` | Completed | Fused layer-boundary activation checkpointing slashing CPU training memory footprint by over 90%. |
 | [**Framework Standards Comparison**](./framework_standards_comparison.md) | `concept` | Completed | Paradigm comparison between PyTorch, JAX, GGML, and Mojo native execution patterns. |
+| [**SmolLM2-360M & RLVR Adaptation Plan**](./smollm2_360m_rlvr_adaptation_plan.md) | `design` | Proposed | Adaptation roadmap for running post-Step 0 SFT SmolLM2-360M in `llamojo` (GGUF/tokenizer parity, zero-copy FP32 weight sharing, prefix-shared KV cache, and `dim=960` quantization). |
 
 ---
 
