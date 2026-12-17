@@ -1,20 +1,21 @@
-""" Batched prefill for dense decoders (Llama, Mistral, Ministral).
+""" Batched prefill and multi-sequence decoding for dense decoders (Llama, Mistral, Ministral).
 
 Runs up to `n_tok` tokens through all layers together, so every weight matrix is read once per
 batch rather than once per token (matrix-matrix instead of matrix-vector). Same math and same KV
-cache layout as `forward_layer_dense`.
+cache layout as `forward_layer_dense`. The tokens may belong to different sequences when the KV
+slots are passed explicitly (one GRPO rollout step = one batch with the next token of every sequence).
 """
 
 from std.memory import Pointer, unsafe_memcpy, unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 from max.algorithm import parallelize
 
-from ..types import ModelConfig
+from ..types import ModelConfig, null_ptr
 from .threadpool import LlamaPoolSharedPtr, llama_barrier, chunk_start, chunk_end
 from .kernels_norm_rope import rms_norm, fused_silu_mul
 from .kernels_quant import BytePtr, FloatPtr, quantize_row_q8_k
 from .kernels_gemm_quant import gemm_quant_rows
-from .kernels_attn import gqa_decode_head
+from .kernels_attn import gqa_decode_head, gqa_decode_head_slots
 from .models import LayerWeights, apply_dense_rope, dense_attn_scale
 
 comptime DENSE_UBATCH = 32
@@ -45,8 +46,17 @@ def forward_dense_batch(
     v_cache: FloatPtr,
     max_ctx: Int,
     sh: LlamaPoolSharedPtr,
+    kv_slots: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
+    attn_slots: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
+    n_attn_slots: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
 ):
-    """ x[n_tok, hidden_dim] holds token embeddings on entry and final hidden states on return."""
+    """ x[n_tok, hidden_dim] holds token embeddings on entry and final hidden states on return.
+
+    By default the KV cache is indexed by position. With `kv_slots`, token `t` writes its K/V to slot
+    `kv_slots[t]` and attends the `n_attn_slots[t]` slots listed from `attn_slots[t * max_ctx]`
+    (sliding window already applied). Slots must be distinct within the batch.
+    """
+    var by_slot = Int(kv_slots) != 0
     var workers = sh[].workers
     var dim = cfg.hidden_dim
     var ff = cfg.intermediate_dim
@@ -96,8 +106,9 @@ def forward_dense_batch(
                 var pos = Int(positions[unsafe_offset=t])
                 var k_row = k.unsafe_offset(t * kv_dim)
                 apply_dense_rope(cfg, q.unsafe_offset(t * q_dim), k_row, pos)
-                unsafe_memcpy(dest=cache_k.unsafe_offset(pos * kv_dim), src=k_row, count=kv_dim)
-                unsafe_memcpy(dest=cache_v.unsafe_offset(pos * kv_dim), src=v.unsafe_offset(t * kv_dim), count=kv_dim)
+                var slot = Int(kv_slots[unsafe_offset=t]) if by_slot else pos
+                unsafe_memcpy(dest=cache_k.unsafe_offset(slot * kv_dim), src=k_row, count=kv_dim)
+                unsafe_memcpy(dest=cache_v.unsafe_offset(slot * kv_dim), src=v.unsafe_offset(t * kv_dim), count=kv_dim)
             llama_barrier(sh)  # every key of the batch is cached before any query attends
 
             # 4. Causal attention, (token, head) pairs interleaved over workers
@@ -106,12 +117,20 @@ def forward_dense_batch(
                 var t = task // cfg.n_heads
                 var h = task % cfg.n_heads
                 var pos = Int(positions[unsafe_offset=t])
-                gqa_decode_head(
-                    q.unsafe_offset(t * q_dim), cache_k, cache_v, scores.unsafe_offset(wid * max_ctx),
-                    att_out.unsafe_offset(t * q_dim + h * cfg.head_dim), h, pos,
-                    cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, max_ctx,
-                    sliding_window=cfg.sliding_window, attn_scale=dense_attn_scale(cfg, pos),
-                )
+                if by_slot:
+                    gqa_decode_head_slots(
+                        q.unsafe_offset(t * q_dim), cache_k, cache_v, scores.unsafe_offset(wid * max_ctx),
+                        att_out.unsafe_offset(t * q_dim + h * cfg.head_dim), h,
+                        attn_slots.unsafe_offset(t * max_ctx), Int(n_attn_slots[unsafe_offset=t]),
+                        cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn_scale=dense_attn_scale(cfg, pos),
+                    )
+                else:
+                    gqa_decode_head(
+                        q.unsafe_offset(t * q_dim), cache_k, cache_v, scores.unsafe_offset(wid * max_ctx),
+                        att_out.unsafe_offset(t * q_dim + h * cfg.head_dim), h, pos,
+                        cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, max_ctx,
+                        sliding_window=cfg.sliding_window, attn_scale=dense_attn_scale(cfg, pos),
+                    )
                 task += workers
             llama_barrier(sh)
 
@@ -162,3 +181,37 @@ def forward_dense_batch(
     up.unsafe_free()
     q8.unsafe_free()
     scores.unsafe_free()
+
+
+def lm_head_batch(
+    dtype: UInt32,
+    w: BytePtr,
+    vocab_size: Int,
+    dim: Int,
+    output_norm: FloatPtr,
+    norm_eps: Float32,
+    hidden: FloatPtr,
+    n_tok: Int,
+    logits: FloatPtr,
+    workers: Int,
+):
+    """ logits[t, vocab_size] = w @ rms_norm(hidden[t, dim]) for `n_tok` consecutive tokens."""
+    var q8_stride = (dim // 256 + 1) * 292
+    var normed = unsafe_alloc[Float32](n_tok * dim)
+    var q8 = unsafe_alloc[UInt8](n_tok * q8_stride)
+    for t in range(n_tok):
+        var row = normed.unsafe_offset(t * dim)
+        rms_norm(row, hidden.unsafe_offset(t * dim), output_norm, dim, norm_eps)
+        if dim % 256 == 0:
+            quantize_row_q8_k(row, q8.unsafe_offset(t * q8_stride), dim)
+
+    def worker_fn(wid: Int) {imm}:
+        gemm_quant_rows(dtype, w, chunk_start(vocab_size, wid, workers), chunk_end(vocab_size, wid, workers),
+                        dim, normed, dim, q8, q8_stride, n_tok, logits, vocab_size)
+
+    if workers == 1:
+        worker_fn(0)
+    else:
+        parallelize(worker_fn, workers, workers)
+    normed.unsafe_free()
+    q8.unsafe_free()

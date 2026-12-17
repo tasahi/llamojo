@@ -388,8 +388,11 @@ def _random_buf(n: Int, seed: Int, scale: Float32) -> Pointer[Float32, MutUntrac
         p[unsafe_offset=i] = (Float32((s >> 8) % 2001) / 1000.0 - 1.0) * scale
     return p
 
-def _random_model(vocab_size: Int) -> llama_model_p:
-    """ Build a 2-layer random FP32 model whose output depends strongly on the attended history."""
+def _random_model(vocab_size: Int, sliding_window: Int = 0, partial: Bool = False) -> llama_model_p:
+    """ Build a 2-layer random FP32 model whose output depends strongly on the attended history.
+
+    `partial` leaves out the FFN norms, which forces the one-token-at-a-time fallback.
+    """
     var dim = 32
     var ff = 64
     var kv_dim = 16
@@ -405,11 +408,13 @@ def _random_model(vocab_size: Int) -> llama_model_p:
     cfg.max_seq_len = 128
     cfg.rope_theta = 100000.0
     cfg.rope_type = 2
+    cfg.sliding_window = sliding_window
     var layers = List[LayerWeights]()
     for l in range(cfg.n_layers):
         var lw = LayerWeights()
         lw.attn_norm = _random_buf(dim, 10 + l, 1.0)
-        lw.ffn_norm = _random_buf(dim, 20 + l, 1.0)
+        if not partial:
+            lw.ffn_norm = _random_buf(dim, 20 + l, 1.0)
         lw.wq = _random_buf(dim * dim, 30 + l, 0.4).unsafe_bitcast[UInt8]()
         lw.wk = _random_buf(kv_dim * dim, 40 + l, 0.4).unsafe_bitcast[UInt8]()
         lw.wv = _random_buf(kv_dim * dim, 50 + l, 0.4).unsafe_bitcast[UInt8]()
@@ -422,12 +427,12 @@ def _random_model(vocab_size: Int) -> llama_model_p:
         cfg^, _random_buf(vocab_size * dim, 1, 0.5), _random_buf(dim, 2, 1.0), null_ptr[Float32](), layers^
     )
 
-def _test_context(model: llama_model_p, n_ctx: Int) -> llama_context_p:
-    """ Single-threaded context with `n_ctx` KV slots."""
+def _test_context(model: llama_model_p, n_ctx: Int, n_batch: Int = 16, n_threads: Int = 1) -> llama_context_p:
+    """ Context with `n_ctx` KV slots (single-threaded by default)."""
     var cparams = llama_context_default_params()
     cparams.n_ctx = type_of(cparams.n_ctx)(n_ctx)
-    cparams.n_batch = 16
-    cparams.n_threads = 1
+    cparams.n_batch = type_of(cparams.n_batch)(n_batch)
+    cparams.n_threads = type_of(cparams.n_threads)(n_threads)
     return llama_init_from_model(model, cparams)
 
 def _decode_one(ctx: llama_context_p, token: Int, pos: Int, seq: Int) -> Int32:
@@ -616,6 +621,104 @@ def test_state_roundtrip_multi_seq() raises:
     llama_model_free(model)
     print("  ✓ Multi-sequence state round-trip verified")
 
+def _check_batch(
+        ctx: llama_context_p, ref_ctx: llama_context_p, toks: List[Int], poss: List[Int], seqs: List[Int], vocab_size: Int
+    ) raises:
+    """ Decode the entries as one batch in `ctx` and one at a time in `ref_ctx`; logits must be identical.
+
+    Every third entry asks for no logits, and its row must stay untouched.
+    """
+    var n = len(toks)
+    var batch = llama_batch_init(Int32(n), 0, 1)
+    for i in range(n):
+        batch.token[unsafe_offset=i] = Int32(toks[i])
+        batch.pos[unsafe_offset=i] = Int32(poss[i])
+        batch.seq_id[unsafe_offset=i][unsafe_offset=0] = Int32(seqs[i])
+        batch.logits[unsafe_offset=i] = 0 if i % 3 == 2 else 1
+        llama_get_logits_ith(ctx, Int32(i))[unsafe_offset=0] = -777.0
+    assert_equal(llama_decode(ctx, batch), 0)
+    llama_batch_free(batch)
+    for i in range(n):
+        assert_equal(_decode_one(ref_ctx, toks[i], poss[i], seqs[i]), 0)
+        var got = llama_get_logits_ith(ctx, Int32(i))
+        if i % 3 == 2:
+            assert_equal(got[unsafe_offset=0], Float32(-777.0))
+            continue
+        var want = llama_get_logits_ith(ref_ctx, 0)
+        for v in range(vocab_size):
+            assert_equal(got[unsafe_offset=v], want[unsafe_offset=v])
+    for i in range(ctx[].max_ctx):  # same slots, same owners
+        assert_equal(ctx[].kv_cache.cells[unsafe_offset=i].pos, ref_ctx[].kv_cache.cells[unsafe_offset=i].pos)
+        assert_equal(ctx[].kv_cache.cells[unsafe_offset=i].seq_mask, ref_ctx[].kv_cache.cells[unsafe_offset=i].seq_mask)
+
+def _check_batched_rollouts(vocab_size: Int, n_threads: Int, sliding_window: Int, partial: Bool) raises:
+    """ Batched decoding of 5 forked sequences vs one token at a time."""
+    var model = _random_model(vocab_size, sliding_window, partial)
+    var n_seq = 5
+    var n_prompt = 6
+    var ctx = _test_context(model, 160, 64, n_threads)
+    var ref_ctx = _test_context(model, 160, 64, n_threads)
+    var fresh = _test_context(model, 160, 64, n_threads)  # never forked: follows sequence 3 alone
+    for p in range(n_prompt):
+        assert_equal(_decode_one(ctx, _token(99, p, vocab_size), p, 0), 0)
+        assert_equal(_decode_one(ref_ctx, _token(99, p, vocab_size), p, 0), 0)
+        assert_equal(_decode_one(fresh, _token(99, p, vocab_size), p, 0), 0)
+    for s in range(1, n_seq):
+        llama_kv_cache_seq_cp(ctx, 0, Int32(s), 0, Int32(n_prompt))
+        llama_kv_cache_seq_cp(ref_ctx, 0, Int32(s), 0, Int32(n_prompt))
+
+    # 1. Rollout steps: the next token of every sequence in one batch
+    for step in range(6):
+        var pos = n_prompt + step
+        var toks = List[Int]()
+        var poss = List[Int]()
+        var seqs = List[Int]()
+        for s in range(n_seq - 1, -1, -1):  # sequence 3 is entry 1, which has logits
+            toks.append(_token(s, pos, vocab_size))
+            poss.append(pos)
+            seqs.append(s)
+        _check_batch(ctx, ref_ctx, toks, poss, seqs, vocab_size)
+        # ... and a rollout must equal an independent decode of the same text
+        assert_equal(_decode_one(fresh, _token(3, pos, vocab_size), pos, 0), 0)
+        for v in range(vocab_size):
+            assert_equal(llama_get_logits_ith(ctx, 1)[unsafe_offset=v], llama_get_logits_ith(fresh, 0)[unsafe_offset=v])
+
+    # 2. One sequence finishes and its slots are reused by the others, which have different lengths.
+    #    40 entries span two internal batches of 32.
+    assert_true(llama_kv_cache_seq_rm(ctx, 2, -1, -1))
+    assert_true(llama_kv_cache_seq_rm(ref_ctx, 2, -1, -1))
+    var toks = List[Int]()
+    var poss = List[Int]()
+    var seqs = List[Int]()
+    for i in range(16):
+        for s in range(5):
+            if s == 2 or i >= 4 * (s + 1) - (4 if s > 2 else 0):
+                continue
+            toks.append(_token(s, 12 + i, vocab_size))
+            poss.append(12 + i)
+            seqs.append(s)
+    assert_equal(len(toks), 40)
+    _check_batch(ctx, ref_ctx, toks, poss, seqs, vocab_size)
+
+    # 3. A position decoded twice in one batch: the first version must not see the second
+    var toks2: List[Int] = [5, 9, 11, 13, 17, 19]
+    var poss2: List[Int] = [16, 17, 20, 16, 17, 18]
+    var seqs2: List[Int] = [0, 0, 1, 0, 0, 0]
+    _check_batch(ctx, ref_ctx, toks2, poss2, seqs2, vocab_size)
+
+    llama_free(ctx)
+    llama_free(ref_ctx)
+    llama_free(fresh)
+    llama_model_free(model)
+
+def test_batched_multi_seq_decode() raises:
+    print("Testing batched decoding of several sequences...")
+    _check_batched_rollouts(48, n_threads=1, sliding_window=0, partial=False)
+    _check_batched_rollouts(48, n_threads=2, sliding_window=0, partial=False)
+    _check_batched_rollouts(48, n_threads=1, sliding_window=7, partial=False)
+    _check_batched_rollouts(48, n_threads=1, sliding_window=0, partial=True)
+    print("  ✓ Batched logits are identical to one-at-a-time decoding")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 3 Test Suite")
@@ -628,5 +731,6 @@ def main() raises:
     test_interleaved_sequences_including_seq0()
     test_full_kv_cache_is_reported()
     test_state_roundtrip_multi_seq()
+    test_batched_multi_seq_decode()
     print("All Phase 3 tests passed! ✓")
 

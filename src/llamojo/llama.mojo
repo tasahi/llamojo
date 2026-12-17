@@ -61,6 +61,7 @@ from .backend import (
     forward_layer_dense,
     dense_batch_supported,
     forward_dense_batch,
+    lm_head_batch,
     DENSE_UBATCH,
     forward_gemma4_single_token,
     forward_gemma4_single_embd,
@@ -808,29 +809,103 @@ def _load_token_embedding(model: llama_model_p, batch: llama_batch, tok_idx: Int
     var row_ptr = model[].token_embd.unsafe_offset(Int(batch.token[unsafe_offset=tok_idx]) * bpr)
     dequantize_row(emb_type, row_ptr, dst, dim)
 
-def _emit_dense_outputs(ctx: llama_context_p, batch: llama_batch, tok_idx: Int, hidden: FloatPtr):
-    """ Logits (when requested) and embeddings for batch entry `tok_idx` from its final hidden state."""
+def _emit_dense_outputs(ctx: llama_context_p, batch: llama_batch, start: Int, n: Int, hidden: FloatPtr):
+    """ Logits (when requested) and embeddings for batch entries `[start, start + n)`.
+
+    `hidden[n, dim]` holds their final hidden states. Runs of consecutive entries with logits go
+    through the LM head together.
+    """
     var model = ctx[].model
     var cfg = model[].config
     var dim = cfg.hidden_dim
     var vocab_size = max(1, cfg.vocab_size)
-    if batch.logits[unsafe_offset=tok_idx] != 0 and tok_idx < ctx[].n_batch:
-        var xbp = ctx[].pool.sh[].xbp
-        rms_norm(xbp, hidden, model[].output_norm, dim, cfg.norm_eps)
-        var out_logits = ctx[].logits.unsafe_offset(tok_idx * vocab_size)
-        gemv_quant(
-            out_logits,
-            model[].output_weight,
-            model[].output_weight_type,
-            xbp,
-            vocab_size,
-            dim,
-            ctx[].pool.workers,
+    var n_out = min(n, ctx[].n_batch - start)  # only n_batch rows of logits are allocated
+    var t = 0
+    while t < n_out:
+        if batch.logits[unsafe_offset=start + t] == 0:
+            t += 1
+            continue
+        var end = t + 1
+        while end < n_out and batch.logits[unsafe_offset=start + end] != 0:
+            end += 1
+        var out_logits = ctx[].logits.unsafe_offset((start + t) * vocab_size)
+        lm_head_batch(
+            model[].output_weight_type, model[].output_weight, vocab_size, dim, model[].output_norm, cfg.norm_eps,
+            hidden.unsafe_offset(t * dim), end - t, out_logits, ctx[].pool.workers,
         )
         if cfg.logit_softcap > 0.0:
-            apply_logit_softcapping(out_logits, vocab_size, cfg.logit_softcap)
+            apply_logit_softcapping(out_logits, (end - t) * vocab_size, cfg.logit_softcap)
+        t = end
     if Int(ctx[].embeddings) != 0:
-        unsafe_memcpy(dest=ctx[].embeddings.unsafe_offset(tok_idx * dim), src=hidden, count=dim)
+        unsafe_memcpy(dest=ctx[].embeddings.unsafe_offset(start * dim), src=hidden, count=n * dim)
+
+def _collect_attn_slots(
+        ctx: llama_context_p, seq_id: llama_seq_id, pos: Int, dst: Pointer[Int32, MutUntrackedOrigin]
+    ) -> Int:
+    """ List the KV slots that a token of `seq_id` at `pos` attends (itself included); returns the count."""
+    var window = ctx[].model[].config.sliding_window
+    var min_pos = pos - window + 1 if (window > 0 and pos >= window) else 0
+    var n = 0
+    for i in range(ctx[].max_ctx):
+        if ctx[].kv_cache.has_seq(i, seq_id):
+            var cell_pos = Int(ctx[].kv_cache.cells[unsafe_offset=i].pos)
+            if cell_pos >= min_pos and cell_pos <= pos:
+                dst[unsafe_offset=n] = Int32(i)
+                n += 1
+    return n
+
+def _decode_multi_seq_batched(ctx: llama_context_p, batch: llama_batch):
+    """ Decode tokens of any mix of sequences, up to `DENSE_UBATCH` through each layer together.
+
+    Equivalent to decoding the entries one at a time in batch order. The caller has checked that the
+    batch fits in the KV cache and that the model supports `forward_dense_batch`.
+    """
+    var model = ctx[].model
+    var dim = model[].config.hidden_dim
+    var max_ctx = ctx[].max_ctx
+    var n_tokens = Int(batch.n_tokens)
+    var ubatch = min(n_tokens, DENSE_UBATCH)
+    var hidden = unsafe_alloc[Float32](ubatch * dim)
+    var kv_slots = unsafe_alloc[Int32](ubatch)
+    var attn_slots = unsafe_alloc[Int32](ubatch * max_ctx)
+    var n_attn_slots = unsafe_alloc[Int32](ubatch)
+    var read_by = unsafe_alloc[Int32](max_ctx)  # last ubatch (by start index) that attends each slot
+    for i in range(max_ctx):
+        read_by[unsafe_offset=i] = -1
+
+    var start = 0
+    while start < n_tokens:
+        var n = 0
+        while n < ubatch and start + n < n_tokens:
+            var pos = batch.pos[unsafe_offset=start + n]
+            var sid = batch.seq_id[unsafe_offset=start + n][unsafe_offset=0] if Int(batch.seq_id) != 0 else 0
+            var slot = ctx[].kv_cache.alloc_slot(pos, sid)
+            # An earlier token of this ubatch attends the slot being overwritten (a position decoded
+            # twice): run that token first. Allocating again in the next ubatch returns the same slot.
+            if read_by[unsafe_offset=slot] == Int32(start):
+                break
+            kv_slots[unsafe_offset=n] = Int32(slot)
+            var mine = attn_slots.unsafe_offset(n * max_ctx)
+            var n_mine = _collect_attn_slots(ctx, sid, Int(pos), mine)
+            n_attn_slots[unsafe_offset=n] = Int32(n_mine)
+            for i in range(n_mine):
+                read_by[unsafe_offset=Int(mine[unsafe_offset=i])] = Int32(start)
+            _load_token_embedding(model, batch, start + n, hidden.unsafe_offset(n * dim))
+            n += 1
+        forward_dense_batch(
+            model[].layers.unsafe_ptr(), model[].config, n, batch.pos.unsafe_offset(start), hidden,
+            ctx[].kv_cache.k_f32, ctx[].kv_cache.v_f32, max_ctx, ctx[].pool.sh,
+            kv_slots=kv_slots, attn_slots=attn_slots, n_attn_slots=n_attn_slots,
+        )
+        _emit_dense_outputs(ctx, batch, start, n, hidden)
+        unsafe_memcpy(dest=ctx[].x, src=hidden.unsafe_offset((n - 1) * dim), count=dim)
+        start += n
+
+    hidden.unsafe_free()
+    kv_slots.unsafe_free()
+    attn_slots.unsafe_free()
+    n_attn_slots.unsafe_free()
+    read_by.unsafe_free()
 
 def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     """ Run full autoregressive transformer forward pass on tokens in `batch`.
@@ -971,7 +1046,10 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
 
     # Dense architectures (Llama, Mistral, Ministral)
     var layers = model[].layers.unsafe_ptr()
-    if not multi_seq and n_tokens > 1 and dense_batch_supported(layers, cfg.n_layers):
+    if multi_seq and dense_batch_supported(layers, cfg.n_layers):
+        # Single tokens too, so that logits do not depend on how the sequences are grouped in batches
+        _decode_multi_seq_batched(ctx, batch)
+    elif n_tokens > 1 and not multi_seq and dense_batch_supported(layers, cfg.n_layers):
         # Batched prefill: up to DENSE_UBATCH tokens go through each layer together
         var ubatch = min(n_tokens, DENSE_UBATCH)
         var hidden = unsafe_alloc[Float32](ubatch * dim)
@@ -986,12 +1064,12 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
                 layers, cfg, n, batch.pos.unsafe_offset(start), hidden,
                 ctx[].kv_cache.k_f32, ctx[].kv_cache.v_f32, ctx[].max_ctx, sh,
             )
-            for t in range(n):
-                _emit_dense_outputs(ctx, batch, start + t, hidden.unsafe_offset(t * dim))
+            _emit_dense_outputs(ctx, batch, start, n, hidden)
             unsafe_memcpy(dest=ctx[].x, src=hidden.unsafe_offset((n - 1) * dim), count=dim)
             start += n
         hidden.unsafe_free()
     elif multi_seq:
+        # MoE and partial models: one token at a time
         var attn_slots = unsafe_alloc[Int32](ctx[].max_ctx)
         for tok_idx in range(n_tokens):
             var pos = Int(batch.pos[unsafe_offset=tok_idx])
@@ -999,16 +1077,7 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
             if Int(batch.seq_id) != 0:
                 sid = batch.seq_id[unsafe_offset=tok_idx][unsafe_offset=0]
             var kv_slot = ctx[].kv_cache.alloc_slot(Int32(pos), sid)
-            var min_pos = 0
-            if cfg.sliding_window > 0 and pos >= cfg.sliding_window:
-                min_pos = pos - cfg.sliding_window + 1
-            var n_attn_slots = 0
-            for s_i in range(ctx[].max_ctx):
-                if ctx[].kv_cache.has_seq(s_i, sid):
-                    var cpos = Int(ctx[].kv_cache.cells[unsafe_offset=s_i].pos)
-                    if cpos >= min_pos and cpos <= pos:
-                        attn_slots[unsafe_offset=n_attn_slots] = Int32(s_i)
-                        n_attn_slots += 1
+            var n_attn_slots = _collect_attn_slots(ctx, sid, pos, attn_slots)
 
             _load_token_embedding(model, batch, tok_idx, ctx[].x)
 
@@ -1043,7 +1112,7 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
                 worker_fn_ms(0)
             else:
                 parallelize(worker_fn_ms, workers, workers)
-            _emit_dense_outputs(ctx, batch, tok_idx, ctx[].x)
+            _emit_dense_outputs(ctx, batch, tok_idx, 1, ctx[].x)
         attn_slots.unsafe_free()
     else:
         # One token at a time (generation, MoE and partial models)
@@ -1081,7 +1150,7 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
             else:
                 parallelize(worker_fn, workers, workers)
             # Outputs must be taken now: ctx.x is overwritten by the next token
-            _emit_dense_outputs(ctx, batch, tok_idx, ctx[].x)
+            _emit_dense_outputs(ctx, batch, tok_idx, 1, ctx[].x)
 
     ctx[].n_tokens += n_tokens
     return 0

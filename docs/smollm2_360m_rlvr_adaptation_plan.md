@@ -9,6 +9,8 @@ timestamp: 2026-12-17T14:05:00Z
 
 # Implementation Plan: Adapting `llamojo` for Fine-Tuned `SmolLM2-360M` & RLVR Rollouts
 
+> **Update 2026-12-17:** bug fixes, the new state format and batched multi-sequence decoding are recorded in [`rlvr_implementation_log.md`](../../../Learn-Reinfor/docs/rlvr_implementation_log.md).
+
 ## 1. Executive Summary & Target Scope
 
 This document specifies the exact adaptations required in [`llamojo`](..) to run **`HuggingFaceTB/SmolLM2-360M`** after **Step 0 (SFT / fine-tuning)**—whether fine-tuned in PyTorch/Hugging Face or in pure Mojo via `ggojo`—and to serve as the rollout engine and frozen reference policy ($\pi_{\text{ref}}$) for **Steps 1–4 (Verifiers, DPO, GRPO, PPO)** in [`rlvr_mojo_strategy.md`](../../../Learn-Reinfor/docs/rlvr_mojo_strategy.md).
@@ -109,7 +111,7 @@ flowchart LR
    - Previously `split_gpt2_chunks` grouped up to 3 digits (`(i - start) < 3`) and lacked contraction splitting.
    - When `vocab[].pre_type == "smollm"`, match `llama.cpp`'s `LLAMA_VOCAB_PRE_TYPE_SMOLLM` rules:
      - Split **every digit individually** (`\p{N}`, 1 digit per chunk) so numbers in Step 1 Countdown/arithmetic tasks (e.g., `148` → `["1", "4", "8"]`) match Hugging Face token-for-token.
-     - Split English contractions (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`, case-insensitive).
+     - Split English contractions (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`, case-sensitive, as in the official `tokenizer.json`).
      - Handle multi-byte UTF-8 letters/punctuation cleanly.
 3. **Full 256-Entry Inverse GPT-2 Byte Decoding in `src/llamojo/vocab.mojo`:**
    - Replace the 3-character special case (`Ġ`, `Ċ`, `ĉ`) in `token_to_piece_str` with the full 256-entry inverse of `get_gpt2_byte_table()` so `\r` (`č`) and arbitrary UTF-8 byte sequences detokenize losslessly into Mojo verifiers.
@@ -146,6 +148,7 @@ flowchart LR
   - **Tier A (Fast Step 0 Baseline):** Prefill the prompt once on `seq 0`, then snapshot/restore `[0..prompt_len)` via `llama_state_get_data` / `llama_state_set_data` (or a lightweight `llama_kv_cache_prefix_restore(ctx, prompt_len)` that resets cells `>= prompt_len`).
   - **Tier B (Full GRPO Parallel Prefix Sharing):** Add a sequence bitmask (`seq_mask: UInt64`, supporting up to 64 concurrent sequences) to `LlamaKVCell`, wire `seq_cp(src, dst, p0, p1)` to set `dst`'s bit on shared prompt cells without duplicating K/V memory, and update `forward_layer_dense` / `forward_dense_batch` / `gqa_decode_head` to allocate free slots per `seq_id` and attend only over cells matching `seq_id`.
 - **Step 0 Rollout Contract:** Expose a clean wrapper returning `(tokens, prompt_lens, old_log_probs)` with exact completion-only masks (`0` for prompt/padding, `1` for completion tokens).
+- **Batched decoding (2026-12-17):** a batch with tokens of several sequences now runs through `forward_dense_batch` with per-token KV slots, so put the next token of every sequence in one `llama_decode` call. The wrapper is `RolloutEngine` in [`Learn-Reinfor/src/rl/rollout.mojo`](../../../Learn-Reinfor/src/rl/rollout.mojo).
 
 ---
 

@@ -17,6 +17,7 @@ TESTS=(
     "tests/test_gguf.mojo"
     "tests/test_llama_api.mojo"
     "tests/test_kernels.mojo"
+    "tests/test_gemm_quant.mojo"
     "tests/test_context_decode.mojo"
     "tests/test_context_views.mojo"
     "tests/test_vocab_sampler.mojo"
