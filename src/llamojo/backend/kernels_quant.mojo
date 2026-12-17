@@ -1039,6 +1039,39 @@ def dequantize_row(dtype: UInt32, weight_row_ptr: BytePtr, dst: FloatPtr, nc: In
                 var hi = Float32(Int32(p >> 4) - 8)
                 dst[unsafe_offset=xo + j] = lo * d
                 dst[unsafe_offset=xo + j + 16] = hi * d
+    elif dtype == GGMLType.Q4_1:
+        var bpr = nc // 32
+        for blk in range(bpr):
+            var bo = blk * 20
+            var d = load_f16_scale(weight_row_ptr, bo)
+            var m = load_f16_scale(weight_row_ptr, bo + 2)
+            var xo = blk * 32
+            for j in range(16):
+                var p = weight_row_ptr[unsafe_offset=bo + 4 + j]
+                var lo = Float32(p & 0x0F)
+                var hi = Float32(p >> 4)
+                dst[unsafe_offset=xo + j] = lo * d + m
+                dst[unsafe_offset=xo + j + 16] = hi * d + m
+    elif dtype == GGMLType.Q5_0:
+        var bpr = nc // 32
+        for blk in range(bpr):
+            var bo = blk * 22
+            var d = load_f16_scale(weight_row_ptr, bo)
+            var qh = (
+                UInt32(weight_row_ptr[unsafe_offset=bo + 2])
+                | (UInt32(weight_row_ptr[unsafe_offset=bo + 3]) << 8)
+                | (UInt32(weight_row_ptr[unsafe_offset=bo + 4]) << 16)
+                | (UInt32(weight_row_ptr[unsafe_offset=bo + 5]) << 24)
+            )
+            var xo = blk * 32
+            for j in range(16):
+                var p = weight_row_ptr[unsafe_offset=bo + 6 + j]
+                var lo_h = Float32(((qh >> UInt32(j)) & 1) << 4)
+                var hi_h = Float32(((qh >> UInt32(j + 16)) & 1) << 4)
+                var lo = Float32(p & 0x0F) + lo_h - Float32(16)
+                var hi = Float32(p >> 4) + hi_h - Float32(16)
+                dst[unsafe_offset=xo + j] = lo * d
+                dst[unsafe_offset=xo + j + 16] = hi * d
     elif dtype == GGMLType.Q4_K:
         var bpr = nc // 256
         for blk in range(bpr):

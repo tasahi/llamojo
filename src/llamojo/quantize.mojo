@@ -1,5 +1,4 @@
-""" Quantization Pipeline & GGUF Model Converter for llamojo.
-
+""" Quantization Pipeline & GGUF Model Converter for llamojo.\n
 Integrates:
 - MojoLlama/mojo_quantize.mojo block quantization algorithms (Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4)
 - llama.h ABI:
@@ -14,6 +13,7 @@ from std.collections import List
 from std.memory import Pointer, bitcast
 from std.memory.alloc import unsafe_alloc
 
+from .backend.isa import f16_to_f32
 from .types import (
     GGUF_MAGIC,
     GGUF_VERSION,
@@ -153,14 +153,16 @@ def quantize_q5_0_row(
                 q = 15
             if q < -16:
                 q = -16
-            var low = q & 0x0F
-            var high = (UInt32(q >> 4) & 1) << UInt32(j)
+            var qu = q + 16
+            var low = qu & 0x0F
+            var high = (UInt32(qu >> 4) & 1) << UInt32(j)
             qh = qh | high
-            var bi = bo + 6 + j // 2
-            if j % 2 == 0:
-                dst[unsafe_offset=bi] = UInt8(low & 0x0F) | (dst[unsafe_offset=bi] & 0xF0)
+            if j < 16:
+                var bi = bo + 6 + j
+                dst[unsafe_offset=bi] = UInt8(low) | (dst[unsafe_offset=bi] & 0xF0)
             else:
-                dst[unsafe_offset=bi] = UInt8((low & 0x0F) << 4) | (dst[unsafe_offset=bi] & 0x0F)
+                var bi = bo + 6 + (j - 16)
+                dst[unsafe_offset=bi] = UInt8(low << 4) | (dst[unsafe_offset=bi] & 0x0F)
 
         for i in range(4):
             dst[unsafe_offset=bo + 2 + i] = UInt8((qh >> UInt32(i * 8)) & 0xFF)
@@ -550,23 +552,42 @@ def llama_model_quantize(
 
             # Determine whether to quantize (only 2D/3D weight matrices >= 512 elements)
             var do_quant = (ti.n_dims >= 2) and (n_elements >= 512) and (ti.dtype == GGMLType.F32 or ti.dtype == GGMLType.F16)
-            var out_type = target_qt if do_quant else ti.dtype
-            var q_bytes: Int = 0
+            var row_cols = Int(ti.dims[0]) if (ti.n_dims >= 1 and ti.dims[0] > 0) else n_elements
+            var n_rows = n_elements // row_cols if row_cols > 0 else 1
+            var out_type = ti.dtype
+            if do_quant:
+                if ti.name == "token_embd.weight" and (
+                    params.token_embedding_type == GGMLType.Q8_0
+                    or params.token_embedding_type == GGMLType.F16
+                    or params.token_embedding_type == GGMLType.F32
+                ):
+                    if params.token_embedding_type == GGMLType.Q8_0 and (row_cols % 32 != 0):
+                        out_type = GGMLType.F32
+                    else:
+                        out_type = params.token_embedding_type
+                elif (target_qt == GGMLType.Q4_K or target_qt == GGMLType.Q5_K or target_qt == GGMLType.Q6_K) and (row_cols % 256 != 0):
+                    out_type = GGMLType.Q5_0 if (row_cols % 32 == 0) else GGMLType.F32
+                elif (target_qt == GGMLType.Q4_0 or target_qt == GGMLType.Q5_0 or target_qt == GGMLType.Q8_0) and (row_cols % 32 != 0):
+                    out_type = GGMLType.F32
+                else:
+                    out_type = target_qt
 
+            var bpr: Int = 0
             if out_type == GGMLType.Q4_0:
-                q_bytes = (n_elements + 31) // 32 * 18
+                bpr = ((row_cols + 31) // 32) * 18
             elif out_type == GGMLType.Q5_0:
-                q_bytes = (n_elements + 31) // 32 * 22
+                bpr = ((row_cols + 31) // 32) * 22
             elif out_type == GGMLType.Q8_0:
-                q_bytes = (n_elements + 31) // 32 * 34
+                bpr = ((row_cols + 31) // 32) * 34
             elif out_type == GGMLType.Q4_K:
-                q_bytes = (n_elements + 255) // 256 * 144
+                bpr = ((row_cols + 255) // 256) * 144
             elif out_type == GGMLType.Q6_K:
-                q_bytes = (n_elements + 255) // 256 * 210
+                bpr = ((row_cols + 255) // 256) * 210
             elif out_type == GGMLType.F16:
-                q_bytes = n_elements * 2
+                bpr = row_cols * 2
             else:
-                q_bytes = n_elements * 4
+                bpr = row_cols * 4
+            var q_bytes = n_rows * bpr
 
             var aligned_off = align_offset(cur_tensor_data_offset, alignment)
             tensor_out_types.append(out_type)
@@ -624,30 +645,41 @@ def llama_model_quantize(
                 elif ti.dtype == GGMLType.F16:
                     var src_u16 = Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=Int(ti.data_ptr))
                     for e in range(n_elements):
-                        f32_buf[unsafe_offset=e] = Float32(Float64(src_u16[unsafe_offset=e]) / 1024.0)
+                        f32_buf[unsafe_offset=e] = f16_to_f32(src_u16[unsafe_offset=e])
                 else:
                     for e in range(n_elements):
                         f32_buf[unsafe_offset=e] = Float32(0.0)
 
-                # Quantize into payload buffer
+                # Quantize into payload buffer row-by-row
                 var q_buf = unsafe_alloc[UInt8](q_bytes)
                 for b in range(q_bytes):
                     q_buf[unsafe_offset=b] = UInt8(0)
 
-                if out_type == GGMLType.Q4_0:
-                    quantize_q4_0_row(f32_buf, q_buf, n_elements)
-                elif out_type == GGMLType.Q5_0:
-                    quantize_q5_0_row(f32_buf, q_buf, n_elements)
-                elif out_type == GGMLType.Q8_0:
-                    quantize_q8_0_row(f32_buf, q_buf, n_elements)
-                elif out_type == GGMLType.Q4_K:
-                    quantize_q4_k_row(f32_buf, q_buf, n_elements)
-                elif out_type == GGMLType.Q6_K:
-                    quantize_q6_k_row(f32_buf, q_buf, n_elements)
-                else:
-                    var p_f32 = Pointer[Float32, MutUntrackedOrigin](unsafe_from_address=Int(q_buf))
-                    for e in range(n_elements):
-                        p_f32[unsafe_offset=e] = f32_buf[unsafe_offset=e]
+                var row_cols = Int(ti.dims[0]) if (ti.n_dims >= 1 and ti.dims[0] > 0) else n_elements
+                var n_rows = n_elements // row_cols if row_cols > 0 else 1
+                var bpr = q_bytes // n_rows if n_rows > 0 else q_bytes
+
+                for r in range(n_rows):
+                    var row_src = f32_buf.unsafe_offset(r * row_cols)
+                    var row_dst = q_buf.unsafe_offset(r * bpr)
+                    if out_type == GGMLType.Q4_0:
+                        quantize_q4_0_row(row_src, row_dst, row_cols)
+                    elif out_type == GGMLType.Q5_0:
+                        quantize_q5_0_row(row_src, row_dst, row_cols)
+                    elif out_type == GGMLType.Q8_0:
+                        quantize_q8_0_row(row_src, row_dst, row_cols)
+                    elif out_type == GGMLType.Q4_K:
+                        quantize_q4_k_row(row_src, row_dst, row_cols)
+                    elif out_type == GGMLType.Q6_K:
+                        quantize_q6_k_row(row_src, row_dst, row_cols)
+                    elif out_type == GGMLType.F16:
+                        var p_u16 = row_dst.unsafe_bitcast[UInt16]()
+                        for e in range(row_cols):
+                            p_u16[unsafe_offset=e] = encode_f16(row_src[unsafe_offset=e])
+                    else:
+                        var p_f32 = row_dst.unsafe_bitcast[Float32]()
+                        for e in range(row_cols):
+                            p_f32[unsafe_offset=e] = row_src[unsafe_offset=e]
 
                 # Write tensor binary payload
                 f.write(String(unsafe_from_utf8=Span(unsafe_ptr=q_buf, length=q_bytes)))

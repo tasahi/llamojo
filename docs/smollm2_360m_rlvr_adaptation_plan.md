@@ -2,7 +2,7 @@
 type: design
 title: "Implementation Plan: Adapting llamojo for Fine-Tuned SmolLM2-360M & RLVR Rollouts"
 description: "Detailed gap analysis, GGUF/tokenizer parity specification, in-memory FP32 weight binding, prefix-shared KV cache design, and phased roadmap for running post-Step 0 SFT SmolLM2-360M in llamojo."
-status: in-progress
+status: completed
 tags: [smollm2, rlvr, sft, gguf, tokenizer, kv-cache, weight-sharing, quantization, mojo, architecture-plan]
 timestamp: 2026-12-17T14:05:00Z
 ---
@@ -13,7 +13,7 @@ timestamp: 2026-12-17T14:05:00Z
 
 This document specifies the exact adaptations required in [`llamojo`](..) to run **`HuggingFaceTB/SmolLM2-360M`** after **Step 0 (SFT / fine-tuning)**—whether fine-tuned in PyTorch/Hugging Face or in pure Mojo via `ggojo`—and to serve as the rollout engine and frozen reference policy ($\pi_{\text{ref}}$) for **Steps 1–4 (Verifiers, DPO, GRPO, PPO)** in [`rlvr_mojo_strategy.md`](../../../Learn-Reinfor/docs/rlvr_mojo_strategy.md).
 
-`SmolLM2-360M` uses the standard `LlamaForCausalLM` architecture, so `llamojo`'s core dense transformer forward pass (`forward_layer_dense`, `forward_dense_batch`, `gqa_decode`, SwiGLU, RMSNorm, RoPE, and tied-embedding fallback) already supports its math. However, five concrete gaps block **exact post-SFT parity** and **RLVR rollout integration**:
+`SmolLM2-360M` uses the standard `LlamaForCausalLM` architecture, so `llamojo`'s core dense transformer forward pass (`forward_layer_dense`, `forward_dense_batch`, `gqa_decode`, SwiGLU, RMSNorm, RoPE, and tied-embedding fallback) already supports its math. To achieve **exact post-SFT parity** and **RLVR rollout integration**, five concrete gaps were addressed across Phases 1–5:
 1. Incomplete GGUF/tokenizer metadata export in `convert.py` and no full pure-Mojo FP32 GGUF writer in `gguf.mojo`.
 2. Missing `tokenizer.ggml.pre = "smollm"` single-digit splitting and full GPT-2 inverse byte decoding in `vocab_gpt2.mojo` / `vocab.mojo`.
 3. No zero-copy in-memory FP32 weight binding in `llama.mojo` (required for $\rho_t = \exp(\log \pi_\theta - \log \pi_{\text{old}}) = 1.0000$), plus RoPE layout alignment and Python `eval()` logits-offset / C-ABI signature mismatches.
@@ -65,7 +65,7 @@ flowchart LR
 
 | Subsystem | Status | Existing File(s) | Adaptation Needed |
 | :--- | :--- | :--- | :--- |
-| **Dense GQA & SwiGLU Forward** | **Ready** | [`src/llamojo/backend/models.mojo`](../src/llamojo/backend/models.mojo), [`models_batch.mojo`](../src/llamojo/backend/models_batch.mojo) | None for single-sequence forward; needs `seq_id` KV indexing for batched rollouts |
+| **Dense GQA & SwiGLU Forward** | **Ready** | [`src/llamojo/backend/models.mojo`](../src/llamojo/backend/models.mojo), [`models_batch.mojo`](../src/llamojo/backend/models_batch.mojo) | Single-sequence fast path + `seq_id` slot-indexed KV path for batched rollouts |
 | **Attention & Norm/RoPE Kernels** | **Ready** | [`src/llamojo/backend/kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`kernels_norm_rope.mojo`](../src/llamojo/backend/kernels_norm_rope.mojo) | Supports `apply_rope_norm` (`rope_type=0`) and `apply_rope_neox` (`rope_type=2`) |
 | **Tied Embeddings Fallback** | **Ready** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo#L153-L162) | Already aliases `output_weight = token_embd` when `output.weight` is absent |
 | **GGUF Converter & Writer** | **Completed** | [`python/llamojo/convert.py`](../python/llamojo/convert.py), [`src/llamojo/gguf.mojo`](../src/llamojo/gguf.mojo) | `_extract_hf_tokenizer_metadata`, `tie_word_embeddings`, `rope_layout`, `gguf_write_fp32_model` |
@@ -73,7 +73,7 @@ flowchart LR
 | **In-Memory FP32 Weight Binding** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo) | `llama_model_from_memory`, `llama_model_rebind_weights` |
 | **Log-Prob Scoring & Python ABI** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`_lib.py`](../python/llamojo/_lib.py) | `llama_compute_token_logprob`, `n_batch` guard, `last_idx = n - 1`, `llama_init_from_model` 5-arg ABI |
 | **Prefix-Shared KV Cache** | **Completed** | [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`models.mojo`](../src/llamojo/backend/models.mojo), [`kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`llama.mojo`](../src/llamojo/llama.mojo) | `seq_mask` bitmask, `alloc_slot`, `prefix_restore`, `gqa_decode_slots`, multi-seq `llama_decode` |
-| **`dim=960` Quantization** | **Fix** | [`src/llamojo/quantize.mojo`](../src/llamojo/quantize.mojo), [`kernels_quant.mojo`](../src/llamojo/backend/kernels_quant.mojo) | Per-row `dims[0] % 256 != 0` fallback to `Q5_0`/`Q8_0`, fix F16 decode, add `Q5_0` to `dequantize_row` |
+| **`dim=960` Quantization** | **Completed** | [`src/llamojo/quantize.mojo`](../src/llamojo/quantize.mojo), [`kernels_quant.mojo`](../src/llamojo/backend/kernels_quant.mojo) | Row-wise `dims[0] % 256 != 0` fallback to `Q5_0`/`Q8_0`/`F32`, `f16_to_f32`, `Q5_0`/`Q4_1` in `dequantize_row` |
 
 ---
 
@@ -106,7 +106,7 @@ flowchart LR
 1. **Parse `tokenizer.ggml.pre` in `src/llamojo/vocab.mojo`:**
    - Store `var pre_type: String` on `llama_vocab` (default `""`, populated from `gguf.get_string("tokenizer.ggml.pre", "")`).
 2. **Implement `smollm` Pre-Tokenization in `src/llamojo/vocab_gpt2.mojo`:**
-   - Currently `split_gpt2_chunks` groups up to 3 digits (`(i - start) < 3`) and lacks contraction splitting.
+   - Previously `split_gpt2_chunks` grouped up to 3 digits (`(i - start) < 3`) and lacked contraction splitting.
    - When `vocab[].pre_type == "smollm"`, match `llama.cpp`'s `LLAMA_VOCAB_PRE_TYPE_SMOLLM` rules:
      - Split **every digit individually** (`\p{N}`, 1 digit per chunk) so numbers in Step 1 Countdown/arithmetic tasks (e.g., `148` → `["1", "4", "8"]`) match Hugging Face token-for-token.
      - Split English contractions (`'s`, `'t`, `'re`, `'ve`, `'m`, `'ll`, `'d`, case-insensitive).
@@ -141,7 +141,7 @@ flowchart LR
 **Targets:** [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`src/llamojo/backend/kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`src/llamojo/backend/models.mojo`](../src/llamojo/backend/models.mojo), [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo)
 **Verified by:** `tests/test_context_decode.mojo` (`test_prefix_shared_multi_seq_kv_cache`).
 
-- **Current Gap:** `enable_paged` is hardcoded to `False` in `llama.mojo:464`; `forward_layer_dense` and `forward_dense_batch` index `k_cache`/`v_cache` directly by `pos` (ignoring `batch.seq_id` and `kv_cache.cells`); and `LlamaKVCache.seq_cp` overwrites `cells[i].seq_id` rather than aliasing/copying.
+- **Resolved Gap:** `enable_paged` is hardcoded to `False` in `llama.mojo:464`; `forward_layer_dense` and `forward_dense_batch` index `k_cache`/`v_cache` directly by `pos` (ignoring `batch.seq_id` and `kv_cache.cells`); and `LlamaKVCache.seq_cp` overwrites `cells[i].seq_id` rather than aliasing/copying.
 - **Two-Tier Implementation:**
   - **Tier A (Fast Step 0 Baseline):** Prefill the prompt once on `seq 0`, then snapshot/restore `[0..prompt_len)` via `llama_state_get_data` / `llama_state_set_data` (or a lightweight `llama_kv_cache_prefix_restore(ctx, prompt_len)` that resets cells `>= prompt_len`).
   - **Tier B (Full GRPO Parallel Prefix Sharing):** Add a sequence bitmask (`seq_mask: UInt64`, supporting up to 64 concurrent sequences) to `LlamaKVCell`, wire `seq_cp(src, dst, p0, p1)` to set `dst`'s bit on shared prompt cells without duplicating K/V memory, and update `forward_layer_dense` / `forward_dense_batch` / `gqa_decode_head` to allocate free slots per `seq_id` and attend only over cells matching `seq_id`.
@@ -149,8 +149,9 @@ flowchart LR
 
 ---
 
-### Phase 5: `hidden_size = 960` Quantization & Embedding Dequantization
+### Phase 5: `hidden_size = 960` Quantization & Embedding Dequantization *(Completed & Verified)*
 **Targets:** [`src/llamojo/quantize.mojo`](../src/llamojo/quantize.mojo), [`src/llamojo/backend/kernels_quant.mojo`](../src/llamojo/backend/kernels_quant.mojo)
+**Verified by:** `tests/test_vocab_sampler.mojo` (`test_smollm2_dim960_quantize_and_q5_0_dequant`).
 
 *(Required when quantizing frozen $\pi_{\text{ref}}$ or exporting post-RL checkpoints.)*
 1. **Row-Wise `dims[0] % 256 != 0` Fallback in `src/llamojo/quantize.mojo`:**
@@ -175,7 +176,7 @@ flowchart LR
 ## 5. Key Pitfalls & Guardrails Summary
 
 - **`hidden_size = 960` vs. 256-block K-quants:** Never apply `Q4_K`/`Q6_K` to `960`-column matrices; use `Q8_0`/`Q5_0`/`F16` fallback.
-- **`Q5_0` Zero-Embedding Trap:** Keep `token_embd.weight` in `F32`/`F16`/`Q8_0` until `Q5_0` is added to `dequantize_row`.
+- **`Q5_0` Zero-Embedding Trap:** Keep `token_embd.weight` in `F32`/`F16`/`Q8_0` (now also supported in `dequantize_row`, though `F32`/`F16`/`Q8_0` remain preferred for embedding quality).
 - **`smollm` Digit Splitting:** Without `pre = "smollm"` single-digit splitting, arithmetic/Countdown prompts and verifiers will tokenize differently from HF.
 - **RoPE Layout Mismatch:** Mixing GGML-interleaved (`rope_type=0`) and HF/NeoX-split (`rope_type=2`) Q/K weights silently corrupts attention and breaks $\rho_t = 1.0000$.
 - **FP32 Rollout Parity:** Never roll out a quantized copy while training in FP32; bind `llamojo` directly to `ggojo`'s in-memory FP32 weights.

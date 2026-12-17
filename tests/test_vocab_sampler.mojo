@@ -467,6 +467,80 @@ def test_smollm2_pretokenizer_and_byte_decode() raises:
     assert_equal(decode_gpt2_piece("\u00c3\u00a9"), "é")
     print("  ✓ SmolLM2 pre-tokenizer & full GPT-2 byte decode passed")
 
+def test_smollm2_dim960_quantize_and_q5_0_dequant() raises:
+    from std.testing import assert_almost_equal
+    from std.collections import Dict
+    from llamojo import (
+        GGUFValue,
+        GGUFValueType,
+        GGUFFP32Tensor,
+        gguf_write_fp32_model,
+        gguf_load_from_file,
+        llama_model_quantize,
+        llama_model_quantize_default_params,
+        dequantize_row,
+    )
+    print("Testing SmolLM2-360M (dim=960, ff=2560) quantization fallback & Q5_0 dequant...")
+
+    var src_path = "/tmp/test_smollm2_960_f32.gguf"
+    var dst_path = "/tmp/test_smollm2_960_q4k.gguf"
+
+    var meta = Dict[String, GGUFValue]()
+    meta["general.architecture"] = GGUFValue.from_string("llama")
+    meta["general.name"] = GGUFValue.from_string("smollm2-360m-test")
+
+    var w_embd = unsafe_alloc[Float32](960 * 4)
+    for i in range(960 * 4):
+        w_embd[unsafe_offset=i] = Float32((i % 13) - 6) * 0.1
+    var w_q = unsafe_alloc[Float32](960 * 32)
+    for i in range(960 * 32):
+        w_q[unsafe_offset=i] = Float32((i % 11) - 5) * 0.1
+    var w_down = unsafe_alloc[Float32](2560 * 32)
+    for i in range(2560 * 32):
+        w_down[unsafe_offset=i] = Float32((i % 9) - 4) * 0.05
+
+    var d_embd = List[UInt64]()
+    d_embd.append(960)
+    d_embd.append(4)
+    var d_q = List[UInt64]()
+    d_q.append(960)
+    d_q.append(32)
+    var d_down = List[UInt64]()
+    d_down.append(2560)
+    d_down.append(32)
+
+    var tensors = List[GGUFFP32Tensor]()
+    tensors.append(GGUFFP32Tensor("token_embd.weight", d_embd^, w_embd))
+    tensors.append(GGUFFP32Tensor("blk.0.attn_q.weight", d_q^, w_q))
+    tensors.append(GGUFFP32Tensor("blk.0.ffn_down.weight", d_down^, w_down))
+    gguf_write_fp32_model(src_path, meta, tensors)
+
+    var qparams = llama_model_quantize_default_params()
+    qparams.ftype = GGMLType.Q4_K
+    qparams.token_embedding_type = GGMLType.Q8_0
+    assert_equal(llama_model_quantize(src_path, dst_path, qparams), 0)
+
+    var ctx = gguf_load_from_file(dst_path, use_mmap=True, check_tensors=True)
+    assert_equal(ctx.get_tensor("token_embd.weight").dtype, GGMLType.Q8_0)
+    assert_equal(ctx.get_tensor("blk.0.attn_q.weight").dtype, GGMLType.Q5_0)
+    assert_equal(ctx.get_tensor("blk.0.ffn_down.weight").dtype, GGMLType.Q4_K)
+
+    var deq_buf = unsafe_alloc[Float32](960)
+    dequantize_row(GGMLType.Q5_0, ctx.get_tensor_ptr("blk.0.attn_q.weight"), deq_buf, 960)
+    var has_nonzero = False
+    for i in range(960):
+        if deq_buf[unsafe_offset=i] != 0.0:
+            has_nonzero = True
+        assert_almost_equal(deq_buf[unsafe_offset=i], w_q[unsafe_offset=i], atol=0.5)
+    assert_true(has_nonzero)
+
+    deq_buf.unsafe_free()
+    ctx.free()
+    w_embd.unsafe_free()
+    w_q.unsafe_free()
+    w_down.unsafe_free()
+    print("  ✓ SmolLM2-360M dim=960 quantization fallback & Q5_0 dequant passed")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 4, 5 & 7 Test Suite (Vocab, Sampler, SPM Unigram)")
@@ -477,6 +551,7 @@ def main() raises:
     test_gemma_mmbert_bpe_module()
     test_mmbert_special_token_splitter_and_framing()
     test_smollm2_pretokenizer_and_byte_decode()
+    test_smollm2_dim960_quantize_and_q5_0_dequant()
     test_sampler_chain()
     test_quantization_kernels()
     test_full_metadata_quantization()
