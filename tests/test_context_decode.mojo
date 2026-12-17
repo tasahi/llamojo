@@ -212,6 +212,164 @@ def test_full_decode_pipeline() raises:
     llama_backend_free()
     print("  ✓ Full decode pipeline passed")
 
+def test_prefix_shared_multi_seq_kv_cache() raises:
+    from llamojo import (
+        ModelConfig,
+        LayerWeights,
+        llama_model_from_memory,
+        llama_kv_cache_seq_cp,
+        llama_kv_cache_prefix_restore,
+        null_ptr,
+    )
+    print("Testing prefix-shared multi-sequence KV cache (seq_cp + isolated rollouts)...")
+
+    var dim = 16
+    var ff = 32
+    var kv_dim = 8
+    var vocab_size = 8
+
+    var cfg = ModelConfig()
+    cfg.arch = "llama"
+    cfg.hidden_dim = dim
+    cfg.intermediate_dim = ff
+    cfg.n_heads = 2
+    cfg.n_kv_heads = 1
+    cfg.head_dim = 8
+    cfg.n_layers = 1
+    cfg.vocab_size = vocab_size
+    cfg.max_seq_len = 32
+    cfg.rope_theta = 100000.0
+    cfg.rope_type = 2
+
+    var embd = unsafe_alloc[Float32](vocab_size * dim)
+    for i in range(vocab_size * dim):
+        embd[unsafe_offset=i] = Float32((i % 7) - 3) * 0.05
+    var norm = unsafe_alloc[Float32](dim)
+    for i in range(dim):
+        norm[unsafe_offset=i] = 1.0
+    var wq = unsafe_alloc[Float32](dim * dim)
+    var wk = unsafe_alloc[Float32](kv_dim * dim)
+    var wv = unsafe_alloc[Float32](kv_dim * dim)
+    var wo = unsafe_alloc[Float32](dim * dim)
+    var wg = unsafe_alloc[Float32](ff * dim)
+    var wu = unsafe_alloc[Float32](ff * dim)
+    var wd = unsafe_alloc[Float32](dim * ff)
+    for i in range(dim * dim):
+        wq[unsafe_offset=i] = 0.02
+        wo[unsafe_offset=i] = 0.02
+    for i in range(kv_dim * dim):
+        wk[unsafe_offset=i] = 0.02
+        wv[unsafe_offset=i] = 0.02
+    for i in range(ff * dim):
+        wg[unsafe_offset=i] = 0.02
+        wu[unsafe_offset=i] = 0.02
+        wd[unsafe_offset=i] = 0.02
+
+    var layers = List[LayerWeights]()
+    var lw = LayerWeights()
+    lw.attn_norm = norm
+    lw.ffn_norm = norm
+    lw.wq = wq.unsafe_bitcast[UInt8]()
+    lw.wk = wk.unsafe_bitcast[UInt8]()
+    lw.wv = wv.unsafe_bitcast[UInt8]()
+    lw.wo = wo.unsafe_bitcast[UInt8]()
+    lw.w_gate = wg.unsafe_bitcast[UInt8]()
+    lw.w_up = wu.unsafe_bitcast[UInt8]()
+    lw.w_down = wd.unsafe_bitcast[UInt8]()
+    layers.append(lw^)
+
+    var model = llama_model_from_memory(cfg^, embd, norm, null_ptr[Float32](), layers^)
+    var cparams = llama_context_default_params()
+    cparams.n_ctx = 32
+    cparams.n_batch = 16
+    cparams.n_threads = 1
+
+    # 1. Shared-prefix context: prefill [1, 2] on seq 0, fork to seq 1 and seq 2
+    var ctx = llama_init_from_model(model, cparams)
+    var p_toks = unsafe_alloc[llama_token](2)
+    p_toks[unsafe_offset=0] = 1
+    p_toks[unsafe_offset=1] = 2
+    var p_batch = llama_batch_get_one(p_toks, 2)
+    assert_equal(llama_decode(ctx, p_batch), 0)
+    llama_kv_cache_seq_cp(ctx, 0, 1, 0, 2)
+    llama_kv_cache_seq_cp(ctx, 0, 2, 0, 2)
+
+    var s1_batch = llama_batch_init(1, 0, 1)
+    s1_batch.token[unsafe_offset=0] = 3
+    s1_batch.pos[unsafe_offset=0] = 2
+    s1_batch.seq_id[unsafe_offset=0][unsafe_offset=0] = 1
+    s1_batch.logits[unsafe_offset=0] = 1
+    assert_equal(llama_decode(ctx, s1_batch), 0)
+    var l1 = unsafe_alloc[Float32](vocab_size)
+    var p_l1 = llama_get_logits_ith(ctx, 0)
+    for v in range(vocab_size):
+        l1[unsafe_offset=v] = p_l1[unsafe_offset=v]
+
+    var s2_batch = llama_batch_init(1, 0, 1)
+    s2_batch.token[unsafe_offset=0] = 4
+    s2_batch.pos[unsafe_offset=0] = 2
+    s2_batch.seq_id[unsafe_offset=0][unsafe_offset=0] = 2
+    s2_batch.logits[unsafe_offset=0] = 1
+    assert_equal(llama_decode(ctx, s2_batch), 0)
+    var l2 = unsafe_alloc[Float32](vocab_size)
+    var p_l2 = llama_get_logits_ith(ctx, 0)
+    for v in range(vocab_size):
+        l2[unsafe_offset=v] = p_l2[unsafe_offset=v]
+
+    # 2. Independent fresh-context references: [1, 2, 3] and [1, 2, 4]
+    var ref1 = llama_init_from_model(model, cparams)
+    var r1_toks = unsafe_alloc[llama_token](3)
+    r1_toks[unsafe_offset=0] = 1
+    r1_toks[unsafe_offset=1] = 2
+    r1_toks[unsafe_offset=2] = 3
+    var r1_batch = llama_batch_get_one(r1_toks, 3)
+    assert_equal(llama_decode(ref1, r1_batch), 0)
+    var p_r1 = llama_get_logits_ith(ref1, 2)
+    for v in range(vocab_size):
+        assert_almost_equal(l1[unsafe_offset=v], p_r1[unsafe_offset=v], atol=1e-5)
+
+    var ref2 = llama_init_from_model(model, cparams)
+    var r2_toks = unsafe_alloc[llama_token](3)
+    r2_toks[unsafe_offset=0] = 1
+    r2_toks[unsafe_offset=1] = 2
+    r2_toks[unsafe_offset=2] = 4
+    var r2_batch = llama_batch_get_one(r2_toks, 3)
+    assert_equal(llama_decode(ref2, r2_batch), 0)
+    var p_r2 = llama_get_logits_ith(ref2, 2)
+    for v in range(vocab_size):
+        assert_almost_equal(l2[unsafe_offset=v], p_r2[unsafe_offset=v], atol=1e-5)
+
+    # 3. Verify prefix_restore frees completion slots while keeping prompt [0, 2)
+    llama_kv_cache_prefix_restore(ctx, 2)
+    assert_equal(ctx[].kv_cache.cells[unsafe_offset=0].pos, 0)
+    assert_equal(ctx[].kv_cache.cells[unsafe_offset=1].pos, 1)
+    assert_equal(ctx[].kv_cache.cells[unsafe_offset=2].pos, -1)
+
+    llama_batch_free(p_batch)
+    llama_batch_free(s1_batch)
+    llama_batch_free(s2_batch)
+    llama_batch_free(r1_batch)
+    llama_batch_free(r2_batch)
+    p_toks.unsafe_free()
+    r1_toks.unsafe_free()
+    r2_toks.unsafe_free()
+    l1.unsafe_free()
+    l2.unsafe_free()
+    llama_free(ctx)
+    llama_free(ref1)
+    llama_free(ref2)
+    llama_model_free(model)
+    embd.unsafe_free()
+    norm.unsafe_free()
+    wq.unsafe_free()
+    wk.unsafe_free()
+    wv.unsafe_free()
+    wo.unsafe_free()
+    wg.unsafe_free()
+    wu.unsafe_free()
+    wd.unsafe_free()
+    print("  ✓ Prefix-shared multi-sequence KV cache parity verified")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 3 Test Suite")
@@ -220,5 +378,6 @@ def main() raises:
     test_kv_cache_seq_ops()
     test_batch_lifecycle()
     test_full_decode_pipeline()
+    test_prefix_shared_multi_seq_kv_cache()
     print("All Phase 3 tests passed! ✓")
 

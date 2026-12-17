@@ -61,21 +61,21 @@ def axpy_vector(y: FloatPtr, x: FloatPtr, a: Float32, n: Int):
 
 @always_inline
 def gqa_decode_head(
-    q: FloatPtr,
-    k_cache: FloatPtr,
-    v_cache: FloatPtr,
-    att_scores: FloatPtr,
-    out_head: FloatPtr,
-    h: Int,
-    pos: Int,
-    n_heads: Int,
-    n_kv_heads: Int,
-    head_dim: Int,
-    max_ctx: Int,
-    sliding_window: Int = 0,
-    attn_scale: Float32 = 0.0,
-    stride_kv: Int = -1,
-):
+        q: FloatPtr,
+        k_cache: FloatPtr,
+        v_cache: FloatPtr,
+        att_scores: FloatPtr,
+        out_head: FloatPtr,
+        h: Int,
+        pos: Int,
+        n_heads: Int,
+        n_kv_heads: Int,
+        head_dim: Int,
+        max_ctx: Int,
+        sliding_window: Int = 0,
+        attn_scale: Float32 = 0.0,
+        stride_kv: Int = -1,
+    ):
     """ Compute Grouped-Query Attention for a single head `h` at position `pos`.
     
     Q head `h` attends to KV head `h // (n_heads // n_kv_heads)` over history `0..pos`.
@@ -158,6 +158,98 @@ def gqa_decode(
             head_dim,
             max_ctx,
             sliding_window=sliding_window,
+            attn_scale=attn_scale,
+            stride_kv=stride_kv,
+        )
+
+
+@always_inline
+def gqa_decode_head_slots(
+        q: FloatPtr,
+        k_cache: FloatPtr,
+        v_cache: FloatPtr,
+        att_scores: FloatPtr,
+        out_head: FloatPtr,
+        h: Int,
+        slots: Pointer[Int32, MutUntrackedOrigin],
+        n_slots: Int,
+        n_heads: Int,
+        n_kv_heads: Int,
+        head_dim: Int,
+        attn_scale: Float32 = 0.0,
+        stride_kv: Int = -1,
+    ):
+    """ Compute Grouped-Query Attention for head `h` over an explicit list of physical KV `slots`."""
+    if n_slots <= 0:
+        unsafe_memset_zero(out_head, head_dim)
+        return
+    var kv_mul = n_heads // n_kv_heads
+    var kv_h = h // kv_mul
+    var kv_dim = n_kv_heads * head_dim
+    var slot_stride = stride_kv if stride_kv > 0 else kv_dim
+    var q_head_ptr = q.unsafe_offset(h * head_dim)
+    var kv_head_offset = kv_h * head_dim
+    var inv_sqrt_d = attn_scale if attn_scale > 0.0 else (Float32(1.0) / sqrt(Float32(head_dim)))
+
+    var max_score: Float32 = -1e30
+    for idx in range(n_slots):
+        var t = Int(slots[unsafe_offset=idx])
+        var k_slot_ptr = k_cache.unsafe_offset(t * slot_stride + kv_head_offset)
+        var score = dot_vectors(q_head_ptr, k_slot_ptr, head_dim) * inv_sqrt_d
+        att_scores[unsafe_offset=idx] = score
+        if score > max_score:
+            max_score = score
+
+    var sum_exp: Float32 = 0.0
+    for idx in range(n_slots):
+        var exp_s = exp(att_scores[unsafe_offset=idx] - max_score)
+        att_scores[unsafe_offset=idx] = exp_s
+        sum_exp += exp_s
+
+    var inv_sum = Float32(1.0) / (sum_exp + Float32(1e-9))
+
+    unsafe_memset_zero(out_head, head_dim)
+    for idx in range(n_slots):
+        var weight = att_scores[unsafe_offset=idx] * inv_sum
+        var t = Int(slots[unsafe_offset=idx])
+        var v_slot_ptr = v_cache.unsafe_offset(t * slot_stride + kv_head_offset)
+        axpy_vector(out_head, v_slot_ptr, weight, head_dim)
+
+
+@always_inline
+def gqa_decode_slots(
+        q: FloatPtr,
+        k_cache: FloatPtr,
+        v_cache: FloatPtr,
+        att_buf: FloatPtr,
+        out_ptr: FloatPtr,
+        slots: Pointer[Int32, MutUntrackedOrigin],
+        n_slots: Int,
+        n_heads: Int,
+        n_kv_heads: Int,
+        head_dim: Int,
+        max_ctx: Int,
+        head_start: Int,
+        head_end: Int,
+        attn_scale: Float32 = 0.0,
+        stride_kv: Int = -1,
+    ):
+    """ Compute slot-indexed GQA attention decode for a worker's head range [head_start, head_end)."""
+    for h in range(head_start, head_end):
+        var att_scores_h = att_buf.unsafe_offset(h * max_ctx)
+        var out_h = out_ptr.unsafe_offset(h * head_dim)
+        gqa_decode_head_slots(
+            q,
+            k_cache,
+            v_cache,
+            att_scores_h,
+            out_h,
+            h,
+            slots,
+            n_slots,
+            n_heads,
+            n_kv_heads,
+            head_dim,
             attn_scale=attn_scale,
             stride_kv=stride_kv,
         )

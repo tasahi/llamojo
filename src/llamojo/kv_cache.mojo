@@ -109,14 +109,16 @@ struct PageTable(Movable):
 
 @fieldwise_init
 struct LlamaKVCell(Copyable, Movable):
-    """ Metadata slot tracking token position and owning sequence ID."""
+    """ Metadata slot tracking token position, owning sequence ID, and shared sequence bitmask."""
     var pos: llama_pos       # Token sequence position
-    var seq_id: llama_seq_id # Sequence ID (e.g. 0 for primary seq, -1 if free)
+    var seq_id: llama_seq_id # Primary sequence ID (e.g. 0 for primary seq, -1 if free)
+    var seq_mask: UInt64     # Bitmask of sequences sharing this physical slot (0..63)
 
     def __init__(out self):
         """ Initialize an empty free KV cell with position and sequence ID set to -1."""
         self.pos = -1
         self.seq_id = -1
+        self.seq_mask = 0
 
 # ─── Unified KV Cache (F32 and Q8_0) ─────────────────────────────────────────
 
@@ -139,6 +141,7 @@ struct LlamaKVCache(Movable):
     var cells: Pointer[LlamaKVCell, MutUntrackedOrigin]
     var page_table: PageTable
     var has_paged: Bool
+    var multi_seq_active: Bool
     var allocated: Bool
 
     # Gemma 4 hybrid & shared KV parameters
@@ -165,6 +168,7 @@ struct LlamaKVCache(Movable):
         self.type_k = type_k
         self.type_v = type_v
         self.has_paged = enable_paged
+        self.multi_seq_active = False
         self.shared_kv_layers = shared_kv_layers
         self.n_layer_kv = self.n_layers - shared_kv_layers if (shared_kv_layers > 0 and shared_kv_layers < self.n_layers) else self.n_layers
 
@@ -240,6 +244,8 @@ struct LlamaKVCache(Movable):
         if layer == 0:
             self.cells[unsafe_offset=slot].pos = pos
             self.cells[unsafe_offset=slot].seq_id = seq_id
+            if seq_id >= 0 and seq_id < 64:
+                self.cells[unsafe_offset=slot].seq_mask = UInt64(1) << UInt64(seq_id)
 
         var k_dest = self.get_k_ptr(layer, slot)
         var v_dest = self.get_v_ptr(layer, slot)
@@ -256,40 +262,102 @@ struct LlamaKVCache(Movable):
             var off_bytes = layer * self.max_ctx * bytes_per_token + slot * bytes_per_token
             quantize_row_q8_0(v_in, self.v_q8.unsafe_offset(off_bytes), self.kv_dim)
 
+    @always_inline
+    def has_seq(self, slot: Int, seq_id: llama_seq_id) -> Bool:
+        """ Return True if physical `slot` belongs to `seq_id`."""
+        if slot < 0 or slot >= self.max_ctx:
+            return False
+        if seq_id >= 0 and seq_id < 64:
+            return (self.cells[unsafe_offset=slot].seq_mask & (UInt64(1) << UInt64(seq_id))) != 0
+        return self.cells[unsafe_offset=slot].seq_id == seq_id
+
+    @always_inline
+    def mark_cell(mut self, slot: Int, pos: llama_pos, seq_id: llama_seq_id):
+        """ Mark physical `slot` as owned by `seq_id` at `pos`."""
+        if slot < 0 or slot >= self.max_ctx:
+            return
+        self.cells[unsafe_offset=slot].pos = pos
+        self.cells[unsafe_offset=slot].seq_id = seq_id
+        if seq_id >= 0 and seq_id < 64:
+            self.cells[unsafe_offset=slot].seq_mask = UInt64(1) << UInt64(seq_id)
+
+    def alloc_slot(mut self, pos: llama_pos, seq_id: llama_seq_id) -> Int:
+        """ Allocate or reuse a physical KV slot for `(seq_id, pos)`."""
+        if seq_id == 0 and pos >= 0 and Int(pos) < self.max_ctx:
+            var m = self.cells[unsafe_offset=Int(pos)].seq_mask
+            if m == 0 or m == UInt64(1):
+                self.mark_cell(Int(pos), pos, seq_id)
+                return Int(pos)
+
+        var own_mask = (UInt64(1) << UInt64(seq_id)) if (seq_id >= 0 and seq_id < 64) else UInt64(0)
+        for i in range(self.max_ctx):
+            if self.cells[unsafe_offset=i].pos == pos and self.cells[unsafe_offset=i].seq_mask == own_mask and own_mask != 0:
+                return i
+
+        for i in range(self.max_ctx):
+            if self.cells[unsafe_offset=i].seq_mask == 0 and self.cells[unsafe_offset=i].seq_id == -1:
+                self.mark_cell(i, pos, seq_id)
+                return i
+
+        return 0
+
+    def prefix_restore(mut self, prompt_len: llama_pos):
+        """ Free all KV cells with `pos >= prompt_len`, preserving the shared prompt prefix."""
+        for i in range(self.max_ctx):
+            if self.cells[unsafe_offset=i].pos >= prompt_len:
+                self.cells[unsafe_offset=i].pos = -1
+                self.cells[unsafe_offset=i].seq_id = -1
+                self.cells[unsafe_offset=i].seq_mask = 0
+
     def clear(mut self):
         """ Clear all slots in KV cache."""
         for i in range(self.max_ctx):
             self.cells[unsafe_offset=i].pos = -1
             self.cells[unsafe_offset=i].seq_id = -1
+            self.cells[unsafe_offset=i].seq_mask = 0
+        self.multi_seq_active = False
 
     def seq_rm(mut self, seq_id: llama_seq_id, p0: llama_pos, p1: llama_pos) -> Bool:
         """ Remove slots for sequence `seq_id` in range [p0, p1). If p0 < 0 or p1 < 0, removes all matching seq_id."""
         var count = 0
         for i in range(self.max_ctx):
-            var cell_seq = self.cells[unsafe_offset=i].seq_id
             var cell_pos = self.cells[unsafe_offset=i].pos
-            if seq_id < 0 or cell_seq == seq_id:
-                if (p0 < 0 or p1 < 0) or (cell_pos >= p0 and cell_pos < p1):
-                    self.cells[unsafe_offset=i].pos = -1
-                    self.cells[unsafe_offset=i].seq_id = -1
+            if (p0 < 0 or p1 < 0) or (cell_pos >= p0 and cell_pos < p1):
+                if seq_id < 0:
+                    if self.cells[unsafe_offset=i].seq_id != -1 or self.cells[unsafe_offset=i].seq_mask != 0:
+                        self.cells[unsafe_offset=i].pos = -1
+                        self.cells[unsafe_offset=i].seq_id = -1
+                        self.cells[unsafe_offset=i].seq_mask = 0
+                        count += 1
+                elif self.has_seq(i, seq_id):
+                    if seq_id >= 0 and seq_id < 64:
+                        self.cells[unsafe_offset=i].seq_mask &= ~(UInt64(1) << UInt64(seq_id))
+                    if self.cells[unsafe_offset=i].seq_mask == 0:
+                        self.cells[unsafe_offset=i].pos = -1
+                        self.cells[unsafe_offset=i].seq_id = -1
                     count += 1
         return count > 0
 
     def seq_cp(mut self, seq_id_src: llama_seq_id, seq_id_dst: llama_seq_id, p0: llama_pos, p1: llama_pos):
-        """ Copy sequence slots from `seq_id_src` to `seq_id_dst` for prefix sharing."""
+        """ Share sequence slots from `seq_id_src` with `seq_id_dst` over `[p0, p1)` via bitmask."""
+        self.multi_seq_active = True
         for i in range(self.max_ctx):
-            if self.cells[unsafe_offset=i].seq_id == seq_id_src:
+            if self.has_seq(i, seq_id_src):
                 var pos = self.cells[unsafe_offset=i].pos
                 if (p0 < 0 or p1 < 0) or (pos >= p0 and pos < p1):
-                    # In unified cache, alias sequence or assign to next available slot
-                    self.cells[unsafe_offset=i].seq_id = seq_id_dst
+                    if seq_id_dst >= 0 and seq_id_dst < 64:
+                        self.cells[unsafe_offset=i].seq_mask |= UInt64(1) << UInt64(seq_id_dst)
 
     def seq_keep(mut self, seq_id: llama_seq_id):
         """ Keep only slots belonging to `seq_id`, removing all other sequences."""
+        var keep_mask = (UInt64(1) << UInt64(seq_id)) if (seq_id >= 0 and seq_id < 64) else UInt64(0)
         for i in range(self.max_ctx):
-            if self.cells[unsafe_offset=i].seq_id != seq_id:
+            self.cells[unsafe_offset=i].seq_mask &= keep_mask
+            if self.cells[unsafe_offset=i].seq_mask == 0:
                 self.cells[unsafe_offset=i].pos = -1
                 self.cells[unsafe_offset=i].seq_id = -1
+            else:
+                self.cells[unsafe_offset=i].seq_id = seq_id
 
     def seq_add(mut self, seq_id: llama_seq_id, p0: llama_pos, p1: llama_pos, delta: llama_pos):
         """ Shift positions in sequence `seq_id` by `delta` (for context shifting / RoPE rotation)."""

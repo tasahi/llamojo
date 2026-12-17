@@ -17,7 +17,7 @@ from std.utils import StaticTuple
 from std.math import sqrt, log
 from max.algorithm import parallelize
 
-from ..types import ModelConfig, GGMLType, ggml_block_size, ggml_type_size
+from ..types import ModelConfig, GGMLType, ggml_block_size, ggml_type_size, null_ptr
 from .threadpool import (
     LlamaPoolShared,
     LlamaPoolSharedPtr,
@@ -46,7 +46,7 @@ from .kernels_quant import (
     quantize_row_q8_k,
     matmul_quant_fused,
 )
-from .kernels_attn import gqa_decode
+from .kernels_attn import gqa_decode, gqa_decode_slots
 from .moe import MoELayerWeights, MoEExpertWeights, forward_moe_ffn
 
 # ─── Model Weight Descriptors ────────────────────────────────────────────────
@@ -209,6 +209,9 @@ def forward_layer_dense(
         max_ctx: Int,
         wid: Int,
         sh: LlamaPoolSharedPtr,
+        kv_slot: Int = -1,
+        attn_slots: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
+        n_attn_slots: Int = -1,
     ):
     """ Execute one transformer layer across worker threads using persistent spin barriers."""
     var workers = sh[].workers
@@ -288,10 +291,11 @@ def forward_layer_dense(
         apply_dense_rope(cfg, q, k_buf, pos)
     llama_barrier(sh)
 
-    # 4. Write new K, V into cache at current slot `pos`
+    # 4. Write new K, V into cache at current slot
+    var write_slot = kv_slot if kv_slot >= 0 else pos
     if wid == 0:
-        var layer_cache_k = k_cache.unsafe_offset(layer * max_ctx * kv_dim + pos * kv_dim)
-        var layer_cache_v = v_cache.unsafe_offset(layer * max_ctx * kv_dim + pos * kv_dim)
+        var layer_cache_k = k_cache.unsafe_offset(layer * max_ctx * kv_dim + write_slot * kv_dim)
+        var layer_cache_v = v_cache.unsafe_offset(layer * max_ctx * kv_dim + write_slot * kv_dim)
         unsafe_memcpy(dest=layer_cache_k, src=k_buf, count=kv_dim)
         unsafe_memcpy(dest=layer_cache_v, src=v_buf, count=kv_dim)
     llama_barrier(sh)
@@ -299,22 +303,40 @@ def forward_layer_dense(
     # 5. Multihead / Grouped-Query Attention for this worker's heads
     var layer_k_cache_base = k_cache.unsafe_offset(layer * max_ctx * kv_dim)
     var layer_v_cache_base = v_cache.unsafe_offset(layer * max_ctx * kv_dim)
-    gqa_decode(
-        q,
-        layer_k_cache_base,
-        layer_v_cache_base,
-        att_buf,
-        xb,
-        pos,
-        n_heads,
-        n_kv_heads,
-        head_dim,
-        max_ctx,
-        h0,
-        h1,
-        sliding_window=cfg.sliding_window,
-        attn_scale=dense_attn_scale(cfg, pos),
-    )
+    if n_attn_slots >= 0 and Int(attn_slots) != 0:
+        gqa_decode_slots(
+            q,
+            layer_k_cache_base,
+            layer_v_cache_base,
+            att_buf,
+            xb,
+            attn_slots,
+            n_attn_slots,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            h0,
+            h1,
+            attn_scale=dense_attn_scale(cfg, pos),
+        )
+    else:
+        gqa_decode(
+            q,
+            layer_k_cache_base,
+            layer_v_cache_base,
+            att_buf,
+            xb,
+            pos,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            max_ctx,
+            h0,
+            h1,
+            sliding_window=cfg.sliding_window,
+            attn_scale=dense_attn_scale(cfg, pos),
+        )
     llama_barrier(sh)
 
     # 6. Output Projection + Residual Addition

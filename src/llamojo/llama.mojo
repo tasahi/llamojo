@@ -943,8 +943,15 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
         return 0
 
     # Dense architectures (Llama, Mistral, Ministral)
+    var multi_seq = ctx[].kv_cache.multi_seq_active
+    if not multi_seq and Int(batch.seq_id) != 0:
+        for t in range(n_tokens):
+            if batch.seq_id[unsafe_offset=t][unsafe_offset=0] != 0:
+                multi_seq = True
+                break
+
     var layers = model[].layers.unsafe_ptr()
-    if n_tokens > 1 and dense_batch_supported(layers, cfg.n_layers):
+    if not multi_seq and n_tokens > 1 and dense_batch_supported(layers, cfg.n_layers):
         # Batched prefill: up to DENSE_UBATCH tokens go through each layer together
         var ubatch = min(n_tokens, DENSE_UBATCH)
         var hidden = unsafe_alloc[Float32](ubatch * dim)
@@ -953,6 +960,8 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
             var n = min(ubatch, n_tokens - start)
             for t in range(n):
                 _load_token_embedding(model, batch, start + t, hidden.unsafe_offset(t * dim))
+                var p = batch.pos[unsafe_offset=start + t]
+                ctx[].kv_cache.mark_cell(Int(p), p, 0)
             forward_dense_batch(
                 layers, cfg, n, batch.pos.unsafe_offset(start), hidden,
                 ctx[].kv_cache.k_f32, ctx[].kv_cache.v_f32, ctx[].max_ctx, sh,
@@ -962,10 +971,65 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
             unsafe_memcpy(dest=ctx[].x, src=hidden.unsafe_offset((n - 1) * dim), count=dim)
             start += n
         hidden.unsafe_free()
+    elif multi_seq:
+        var attn_slots = unsafe_alloc[Int32](ctx[].max_ctx)
+        for tok_idx in range(n_tokens):
+            var pos = Int(batch.pos[unsafe_offset=tok_idx])
+            var sid: llama_seq_id = 0
+            if Int(batch.seq_id) != 0:
+                sid = batch.seq_id[unsafe_offset=tok_idx][unsafe_offset=0]
+            var kv_slot = ctx[].kv_cache.alloc_slot(Int32(pos), sid)
+            var min_pos = 0
+            if cfg.sliding_window > 0 and pos >= cfg.sliding_window:
+                min_pos = pos - cfg.sliding_window + 1
+            var n_attn_slots = 0
+            for s_i in range(ctx[].max_ctx):
+                if ctx[].kv_cache.has_seq(s_i, sid):
+                    var cpos = Int(ctx[].kv_cache.cells[unsafe_offset=s_i].pos)
+                    if cpos >= min_pos and cpos <= pos:
+                        attn_slots[unsafe_offset=n_attn_slots] = Int32(s_i)
+                        n_attn_slots += 1
+
+            _load_token_embedding(model, batch, tok_idx, ctx[].x)
+
+            def worker_fn_ms(wid: Int) {imm}:
+                for l in range(cfg.n_layers):
+                    var lw = model[].layers[l].copy()
+                    forward_layer_dense(
+                        l,
+                        pos,
+                        lw,
+                        cfg,
+                        ctx[].x,
+                        ctx[].xb,
+                        ctx[].xb2,
+                        ctx[].hb,
+                        ctx[].hb2,
+                        ctx[].q,
+                        ctx[].k_buf,
+                        ctx[].v_buf,
+                        ctx[].att_buf,
+                        ctx[].kv_cache.k_f32,
+                        ctx[].kv_cache.v_f32,
+                        ctx[].max_ctx,
+                        wid,
+                        sh,
+                        kv_slot=kv_slot,
+                        attn_slots=attn_slots,
+                        n_attn_slots=n_attn_slots,
+                    )
+
+            if workers == 1:
+                worker_fn_ms(0)
+            else:
+                parallelize(worker_fn_ms, workers, workers)
+            _emit_dense_outputs(ctx, batch, tok_idx, ctx[].x)
+        attn_slots.unsafe_free()
     else:
         # One token at a time (generation, MoE and partial models)
         for tok_idx in range(n_tokens):
             var pos = Int(batch.pos[unsafe_offset=tok_idx])
+            ctx[].kv_cache.mark_cell(pos, Int32(pos), 0)
             _load_token_embedding(model, batch, tok_idx, ctx[].x)
 
             def worker_fn(wid: Int) {imm}:
@@ -1124,6 +1188,11 @@ def llama_kv_cache_seq_add(ctx: llama_context_p, seq_id: llama_seq_id, p0: llama
     """ Shift cached token positions for `seq_id` in `[p0, p1)` by `delta`."""
     if Int(ctx) != 0:
         ctx[].kv_cache.seq_add(seq_id, p0, p1, delta)
+
+def llama_kv_cache_prefix_restore(ctx: llama_context_p, prompt_len: llama_pos):
+    """ Free KV cache slots at `pos >= prompt_len`, preserving the shared prompt prefix."""
+    if Int(ctx) != 0:
+        ctx[].kv_cache.prefix_restore(prompt_len)
 
 # ─── Context State Serialization API (Gap 4: save_state & load_state) ────────
 

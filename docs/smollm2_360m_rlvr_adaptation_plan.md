@@ -72,7 +72,7 @@ flowchart LR
 | **SmolLM2 Tokenizer** | **Completed** | [`src/llamojo/vocab_gpt2.mojo`](../src/llamojo/vocab_gpt2.mojo), [`src/llamojo/vocab.mojo`](../src/llamojo/vocab.mojo) | `_split_smollm_chunks`, `decode_gpt2_piece`, `llama_vocab.pre_type` |
 | **In-Memory FP32 Weight Binding** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo) | `llama_model_from_memory`, `llama_model_rebind_weights` |
 | **Log-Prob Scoring & Python ABI** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`_lib.py`](../python/llamojo/_lib.py) | `llama_compute_token_logprob`, `n_batch` guard, `last_idx = n - 1`, `llama_init_from_model` 5-arg ABI |
-| **Prefix-Shared KV Cache** | **Extend** | [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`models.mojo`](../src/llamojo/backend/models.mojo) | Wire `seq_id` / `seq_cp` bitmask or slot table into `forward_layer_dense` & `forward_dense_batch` |
+| **Prefix-Shared KV Cache** | **Completed** | [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`models.mojo`](../src/llamojo/backend/models.mojo), [`kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`llama.mojo`](../src/llamojo/llama.mojo) | `seq_mask` bitmask, `alloc_slot`, `prefix_restore`, `gqa_decode_slots`, multi-seq `llama_decode` |
 | **`dim=960` Quantization** | **Fix** | [`src/llamojo/quantize.mojo`](../src/llamojo/quantize.mojo), [`kernels_quant.mojo`](../src/llamojo/backend/kernels_quant.mojo) | Per-row `dims[0] % 256 != 0` fallback to `Q5_0`/`Q8_0`, fix F16 decode, add `Q5_0` to `dequantize_row` |
 
 ---
@@ -137,8 +137,9 @@ flowchart LR
 
 ---
 
-### Phase 4: Prefix-Shared Multi-Sequence KV Cache for Batched Rollouts
-**Targets:** [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`src/llamojo/backend/models.mojo`](../src/llamojo/backend/models.mojo), [`src/llamojo/backend/models_batch.mojo`](../src/llamojo/backend/models_batch.mojo), [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo)
+### Phase 4: Prefix-Shared Multi-Sequence KV Cache for Batched Rollouts *(Completed & Verified)*
+**Targets:** [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`src/llamojo/backend/kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`src/llamojo/backend/models.mojo`](../src/llamojo/backend/models.mojo), [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo)
+**Verified by:** `tests/test_context_decode.mojo` (`test_prefix_shared_multi_seq_kv_cache`).
 
 - **Current Gap:** `enable_paged` is hardcoded to `False` in `llama.mojo:464`; `forward_layer_dense` and `forward_dense_batch` index `k_cache`/`v_cache` directly by `pos` (ignoring `batch.seq_id` and `kv_cache.cells`); and `LlamaKVCache.seq_cp` overwrites `cells[i].seq_id` rather than aliasing/copying.
 - **Two-Tier Implementation:**
