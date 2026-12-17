@@ -352,6 +352,7 @@ def llama_init_from_model(
         n_ctx: UInt32 = 2048,
         n_batch: UInt32 = 512,
         n_threads: Int32 = 2,
+        use_macro_graph: Bool = False,
     ) abi("c") -> llama_context_p:
     """ Create an inference context for the model."""
     if Int(model) == 0:

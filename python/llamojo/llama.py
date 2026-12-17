@@ -316,6 +316,7 @@ class Llama:
         # Token and state tracking
         self.input_ids: List[int] = []
         self.scores: Optional[Any] = None
+        self._last_logit_idx: int = 0
         self._generation: int = 1
 
         # Chat format resolution
@@ -597,7 +598,8 @@ class Llama:
             if ret != 0:
                 raise RuntimeError("llama_decode failed during batched prefill")
             self.input_ids.extend(tokens)
-            last_idx = n - 1 if all_logits else 0
+            last_idx = n - 1
+            self._last_logit_idx = last_idx
             logits_ptr = self._lib.llama_get_logits_ith(self._ctx, last_idx)
             if logits_ptr:
                 addr = ctypes.cast(logits_ptr, ctypes.c_void_p).value
@@ -619,7 +621,7 @@ class Llama:
             **kwargs: Any,
         ) -> int:
         """ Sample a token from the current context logits."""
-        logits = self._lib.llama_get_logits_ith(self._ctx, 0)
+        logits = self._lib.llama_get_logits_ith(self._ctx, getattr(self, "_last_logit_idx", 0))
         self._apply_logits_processors(idx, logits, logits_processor, logit_bias)
         smpl = self._build_sampler(temp=temp, top_k=top_k, top_p=top_p, grammar=grammar)
         try:
@@ -650,7 +652,7 @@ class Llama:
         smpl = self._build_sampler(temp=temp, top_k=top_k, top_p=top_p, grammar=grammar)
         try:
             while True:
-                logits = self._lib.llama_get_logits_ith(self._ctx, 0)
+                logits = self._lib.llama_get_logits_ith(self._ctx, getattr(self, "_last_logit_idx", 0))
                 self._apply_logits_processors(all_tokens, logits, logits_processor, logit_bias)
                 next_tok = self._lib.llama_sampler_sample_token(
                     smpl, logits, self.n_vocab, temp
@@ -666,8 +668,9 @@ class Llama:
                 ret = self._lib.llama_decode(self._ctx, batch)
                 if ret != 0:
                     break
+                self._last_logit_idx = 0
                 curr_pos += 1
-            logits_ptr = self._lib.llama_get_logits_ith(self._ctx, 0)
+            logits_ptr = self._lib.llama_get_logits_ith(self._ctx, getattr(self, "_last_logit_idx", 0))
             if logits_ptr:
                 addr = ctypes.cast(logits_ptr, ctypes.c_void_p).value
                 if _NUMPY_AVAILABLE:

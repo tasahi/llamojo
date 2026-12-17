@@ -70,8 +70,8 @@ flowchart LR
 | **Tied Embeddings Fallback** | **Ready** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo#L153-L162) | Already aliases `output_weight = token_embd` when `output.weight` is absent |
 | **GGUF Converter & Writer** | **Completed** | [`python/llamojo/convert.py`](../python/llamojo/convert.py), [`src/llamojo/gguf.mojo`](../src/llamojo/gguf.mojo) | `_extract_hf_tokenizer_metadata`, `tie_word_embeddings`, `rope_layout`, `gguf_write_fp32_model` |
 | **SmolLM2 Tokenizer** | **Completed** | [`src/llamojo/vocab_gpt2.mojo`](../src/llamojo/vocab_gpt2.mojo), [`src/llamojo/vocab.mojo`](../src/llamojo/vocab.mojo) | `_split_smollm_chunks`, `decode_gpt2_piece`, `llama_vocab.pre_type` |
-| **In-Memory FP32 Weight Binding** | **New** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo) | Non-owning `llama_model_from_memory` + `rebind` for bit-identical $\pi_\theta$ / $\pi_{\text{old}}$ |
-| **Log-Prob Scoring & Python ABI** | **Fix / New** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`_lib.py`](../python/llamojo/_lib.py) | Fused `log_softmax + gather`, `n_batch` guard, fix `last_idx = n - 1` & `llama_init_from_model` ABI |
+| **In-Memory FP32 Weight Binding** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo) | `llama_model_from_memory`, `llama_model_rebind_weights` |
+| **Log-Prob Scoring & Python ABI** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`_lib.py`](../python/llamojo/_lib.py) | `llama_compute_token_logprob`, `n_batch` guard, `last_idx = n - 1`, `llama_init_from_model` 5-arg ABI |
 | **Prefix-Shared KV Cache** | **Extend** | [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`models.mojo`](../src/llamojo/backend/models.mojo) | Wire `seq_id` / `seq_cp` bitmask or slot table into `forward_layer_dense` & `forward_dense_batch` |
 | **`dim=960` Quantization** | **Fix** | [`src/llamojo/quantize.mojo`](../src/llamojo/quantize.mojo), [`kernels_quant.mojo`](../src/llamojo/backend/kernels_quant.mojo) | Per-row `dims[0] % 256 != 0` fallback to `Q5_0`/`Q8_0`, fix F16 decode, add `Q5_0` to `dequantize_row` |
 
@@ -118,8 +118,9 @@ flowchart LR
 
 ---
 
-### Phase 3: Zero-Copy FP32 Weight Binding, RoPE Alignment & Log-Prob Scoring
+### Phase 3: Zero-Copy FP32 Weight Binding, RoPE Alignment & Log-Prob Scoring *(Completed & Verified)*
 **Targets:** [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`src/llamojo/c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`python/llamojo/_lib.py`](../python/llamojo/_lib.py)
+**Verified by:** `tests/test_llama_api.mojo` (`test_in_memory_fp32_model_and_logprob`), `tests/test_safetensors_interop.py`.
 
 1. **In-Memory FP32 `llama_model` Construction & Rebinding (`src/llamojo/llama.mojo`):**
    - Add `llama_model_from_memory(config, vocab, token_embd, output_norm, output_weight, layers)` and `llama_model_rebind_weights(...)` binding non-owning `FloatPtr`/`BytePtr` views directly to `ggojo` (`GojoContext` / `TransformerBlockNode`) FP32 buffers.

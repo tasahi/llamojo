@@ -144,11 +144,129 @@ def test_spin_barrier_pool_and_llama2_sublibrary() raises:
     pool.free()
     print("  ✓ Spin-barrier worker pool and llama2 sublibrary kernels verified")
 
+def test_in_memory_fp32_model_and_logprob() raises:
+    from std.memory.alloc import unsafe_alloc
+    from llamojo import (
+        ModelConfig,
+        LayerWeights,
+        llama_model_from_memory,
+        llama_model_rebind_weights,
+        llama_compute_token_logprob,
+        llama_context_default_params,
+        llama_init_from_model,
+        llama_batch_get_one,
+        llama_decode,
+        llama_get_logits_ith,
+        llama_kv_cache_clear,
+        llama_batch_free,
+        llama_free,
+        llama_token,
+        null_ptr,
+    )
+    print("Testing in-memory FP32 weight binding, NeoX RoPE, and fused log_softmax + gather...")
+
+    var dim = 16
+    var ff = 32
+    var kv_dim = 8
+    var vocab_size = 8
+
+    var cfg = ModelConfig()
+    cfg.arch = "llama"
+    cfg.hidden_dim = dim
+    cfg.intermediate_dim = ff
+    cfg.n_heads = 2
+    cfg.n_kv_heads = 1
+    cfg.head_dim = 8
+    cfg.n_layers = 1
+    cfg.vocab_size = vocab_size
+    cfg.max_seq_len = 32
+    cfg.rope_theta = 100000.0
+    cfg.rope_type = 2  # NeoX RoPE
+
+    var embd = unsafe_alloc[Float32](vocab_size * dim)
+    for i in range(vocab_size * dim):
+        embd[unsafe_offset=i] = Float32((i % 7) - 3) * 0.05
+    var norm = unsafe_alloc[Float32](dim)
+    for i in range(dim):
+        norm[unsafe_offset=i] = 1.0
+
+    var wq = unsafe_alloc[Float32](dim * dim)
+    var wk = unsafe_alloc[Float32](kv_dim * dim)
+    var wv = unsafe_alloc[Float32](kv_dim * dim)
+    var wo = unsafe_alloc[Float32](dim * dim)
+    var wg = unsafe_alloc[Float32](ff * dim)
+    var wu = unsafe_alloc[Float32](ff * dim)
+    var wd = unsafe_alloc[Float32](dim * ff)
+    for i in range(dim * dim):
+        wq[unsafe_offset=i] = 0.02
+        wo[unsafe_offset=i] = 0.02
+    for i in range(kv_dim * dim):
+        wk[unsafe_offset=i] = 0.02
+        wv[unsafe_offset=i] = 0.02
+    for i in range(ff * dim):
+        wg[unsafe_offset=i] = 0.02
+        wu[unsafe_offset=i] = 0.02
+        wd[unsafe_offset=i] = 0.02
+
+    var layers = List[LayerWeights]()
+    var lw = LayerWeights()
+    lw.attn_norm = norm
+    lw.ffn_norm = norm
+    lw.wq = wq.unsafe_bitcast[UInt8]()
+    lw.wk = wk.unsafe_bitcast[UInt8]()
+    lw.wv = wv.unsafe_bitcast[UInt8]()
+    lw.wo = wo.unsafe_bitcast[UInt8]()
+    lw.w_gate = wg.unsafe_bitcast[UInt8]()
+    lw.w_up = wu.unsafe_bitcast[UInt8]()
+    lw.w_down = wd.unsafe_bitcast[UInt8]()
+    layers.append(lw^)
+
+    var model = llama_model_from_memory(cfg^, embd, norm, null_ptr[Float32](), layers^)
+    var cparams = llama_context_default_params()
+    cparams.n_ctx = 32
+    cparams.n_batch = 16
+    cparams.n_threads = 1
+    var ctx = llama_init_from_model(model, cparams)
+
+    var toks = unsafe_alloc[llama_token](2)
+    toks[unsafe_offset=0] = 1
+    toks[unsafe_offset=1] = 2
+    var batch = llama_batch_get_one(toks, 2)
+    assert_equal(llama_decode(ctx, batch), 0)
+    var logits_old = llama_get_logits_ith(ctx, 1)
+    var lp_old = llama_compute_token_logprob(logits_old, vocab_size, 3)
+
+    # Rebind identical FP32 pointers and verify rho_t = exp(lp_new - lp_old) == 1.0
+    var layers2 = List[LayerWeights]()
+    layers2.append(model[].layers[0].copy())
+    llama_model_rebind_weights(model, embd, norm, null_ptr[Float32](), layers2)
+    llama_kv_cache_clear(ctx)
+    assert_equal(llama_decode(ctx, batch), 0)
+    var logits_new = llama_get_logits_ith(ctx, 1)
+    var lp_new = llama_compute_token_logprob(logits_new, vocab_size, 3)
+    assert_almost_equal(lp_new, lp_old, atol=1e-6)
+
+    llama_batch_free(batch)
+    toks.unsafe_free()
+    llama_free(ctx)
+    llama_model_free(model)
+    embd.unsafe_free()
+    norm.unsafe_free()
+    wq.unsafe_free()
+    wk.unsafe_free()
+    wv.unsafe_free()
+    wo.unsafe_free()
+    wg.unsafe_free()
+    wu.unsafe_free()
+    wd.unsafe_free()
+    print("  ✓ In-memory FP32 binding, rebind & fused log_softmax + gather verified")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 1 llama.h API & Worker Pool Tests")
     print("============================================================")
     test_llama_lifecycle_and_model_api()
     test_spin_barrier_pool_and_llama2_sublibrary()
+    test_in_memory_fp32_model_and_logprob()
     print("All Phase 1 API tests passed! ✓")
 

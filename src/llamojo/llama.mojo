@@ -1,5 +1,4 @@
-""" Public llama.h-compatible API for llamojo.
-
+""" Public llama.h-compatible API for llamojo.\n
 Phases 1-3 complete implementation:
   - llama_backend_init / llama_backend_free / llama_print_system_info
   - llama_model_default_params / llama_context_default_params / llama_model_quantize_default_params
@@ -17,6 +16,7 @@ from std.memory import Pointer, unsafe_memset_zero, unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 from std.sys.info import num_performance_cores, num_logical_cores
 from std import time
+from std.math import exp, log
 from max.algorithm import parallelize
 
 from .types import (
@@ -292,6 +292,45 @@ struct llama_model(Movable):
         self.config = config^
         self.params = params
 
+    def __init__( out self,
+            var config: ModelConfig,
+            token_embd: FloatPtr,
+            output_norm: FloatPtr,
+            output_weight: FloatPtr,
+            var layers: List[LayerWeights],
+            params: llama_model_params,
+        ):
+        """ Construct a non-owning `llama_model` bound directly to in-memory FP32 weight buffers."""
+        self.gguf = GGUFContext()
+        self.vocab_tokens = List[String]()
+        self.vocab_scores = List[Float32]()
+        self.vocab_types = List[Int32]()
+        self.bos_token_id = 1
+        self.eos_token_id = 2
+        self.eot_token_id = -1
+        self.pad_token_id = -1
+        self.n_params = 0
+        self.total_bytes = 0
+
+        self.token_embd = token_embd.unsafe_bitcast[UInt8]()
+        self.token_embd_type = GGMLType.F32
+        self.output_norm = output_norm
+        if Int(output_weight) != 0:
+            self.output_weight = output_weight.unsafe_bitcast[UInt8]()
+        else:
+            self.output_weight = self.token_embd
+        self.output_weight_type = GGMLType.F32
+
+        self.per_layer_token_embd = null_ptr[UInt8]()
+        self.per_layer_token_embd_type = GGMLType.F32
+        self.per_layer_model_proj = null_ptr[UInt8]()
+        self.per_layer_model_proj_type = GGMLType.F32
+        self.per_layer_proj_norm = null_ptr[Float32]()
+
+        self.layers = layers^
+        self.config = config^
+        self.params = params
+
 comptime llama_model_p = Pointer[llama_model, MutUntrackedOrigin]
 
 def _gguf_layer_int(gguf: GGUFContext, key: String, l: Int, default: Int) -> Int:
@@ -307,8 +346,7 @@ def _gguf_layer_int(gguf: GGUFContext, key: String, l: Int, default: Int) -> Int
 
 
 def gemma4_apply_layer_plan(mut model: llama_model) raises:
-    """ Fill `LayerWeights.g4_*` from the GGUF so the Gemma 4 decoder has no size baked in.
-
+    """ Fill `LayerWeights.g4_*` from the GGUF so the Gemma 4 decoder has no size baked in.\n
     Keys (llama.cpp `LLM_ARCH_GEMMA4` naming): attention.sliding_window_pattern, head_count[_kv],
     key_length[_swa], feed_forward_length, rope.freq_base[_swa], rope.dimension_count[_swa],
     attention.shared_kv_layers, and the `rope_freqs` tensor (proportional RoPE of global layers).
@@ -402,6 +440,7 @@ struct llama_context(Movable):
     var pool: LlamaWorkerPool
     var n_tokens: Int
     var max_ctx: Int
+    var n_batch: Int
     var dim: Int
     var hidden_dim: Int
     var vocab_size: Int
@@ -490,6 +529,7 @@ struct llama_context(Movable):
         self.proj_buf = unsafe_alloc[Float32](self.dim)
 
         var n_batch = Int(params.n_batch) if params.n_batch > 0 else 512
+        self.n_batch = n_batch
         var logits_size = max(1, self.vocab_size) * n_batch
         self.logits = unsafe_alloc[Float32](logits_size)
         unsafe_memset_zero(self.logits, logits_size)
@@ -774,7 +814,7 @@ def _emit_dense_outputs(ctx: llama_context_p, batch: llama_batch, tok_idx: Int, 
     var cfg = model[].config
     var dim = cfg.hidden_dim
     var vocab_size = max(1, cfg.vocab_size)
-    if batch.logits[unsafe_offset=tok_idx] != 0:
+    if batch.logits[unsafe_offset=tok_idx] != 0 and tok_idx < ctx[].n_batch:
         var xbp = ctx[].pool.sh[].xbp
         rms_norm(xbp, hidden, model[].output_norm, dim, cfg.norm_eps)
         var out_logits = ctx[].logits.unsafe_offset(tok_idx * vocab_size)
@@ -876,7 +916,7 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
                 )
 
             # Gemma 4 Final Output Norm + Tied LM-Head + Softcapping
-            if batch.logits[unsafe_offset=tok_idx] != 0:
+            if batch.logits[unsafe_offset=tok_idx] != 0 and tok_idx < ctx[].n_batch:
                 var xbp = sh[].xbp
                 rms_norm(xbp, ctx[].x, model[].output_norm, dim, cfg.norm_eps)
 
@@ -989,6 +1029,73 @@ def llama_get_embeddings(ctx: llama_context_p) -> FloatPtr:
     if Int(ctx) == 0:
         return null_ptr[Float32]()
     return ctx[].embeddings
+
+
+def llama_model_from_memory(
+        var config: ModelConfig,
+        token_embd: FloatPtr,
+        output_norm: FloatPtr,
+        output_weight: FloatPtr,
+        var layers: List[LayerWeights],
+    ) -> llama_model_p:
+    """ Allocate a non-owning `llama_model` bound directly to in-memory FP32 weight buffers."""
+    var params = llama_model_default_params()
+    params.use_mmap = False
+    var model = llama_model(
+        config^,
+        token_embd,
+        output_norm,
+        output_weight,
+        layers^,
+        params,
+    )
+    var model_ptr = unsafe_alloc[llama_model](1)
+    model_ptr.unsafe_write(model^)
+    return model_ptr
+
+
+def llama_model_rebind_weights(
+        model: llama_model_p,
+        token_embd: FloatPtr,
+        output_norm: FloatPtr,
+        output_weight: FloatPtr,
+        layers: List[LayerWeights],
+    ):
+    """ Rebind an existing `llama_model` to updated in-memory FP32 weight buffers with zero allocations."""
+    if Int(model) == 0:
+        return
+    model[].token_embd = token_embd.unsafe_bitcast[UInt8]()
+    model[].token_embd_type = GGMLType.F32
+    model[].output_norm = output_norm
+    if Int(output_weight) != 0:
+        model[].output_weight = output_weight.unsafe_bitcast[UInt8]()
+    else:
+        model[].output_weight = model[].token_embd
+    model[].output_weight_type = GGMLType.F32
+    var n_copy = min(len(model[].layers), len(layers))
+    for l in range(n_copy):
+        model[].layers[l] = layers[l].copy()
+
+
+def llama_compute_token_logprob(
+        logits: FloatPtr,
+        vocab_size: Int,
+        target_token: llama_token,
+    ) -> Float32:
+    """ Compute `log_softmax(logits)[target_token]` in a single numerically stable pass."""
+    var tid = Int(target_token)
+    if Int(logits) == 0 or vocab_size <= 0 or tid < 0 or tid >= vocab_size:
+        return Float32(-1e30)
+    var max_val = logits[unsafe_offset=0]
+    for i in range(1, vocab_size):
+        var v = logits[unsafe_offset=i]
+        if v > max_val:
+            max_val = v
+    var sum_exp: Float32 = 0.0
+    for i in range(vocab_size):
+        sum_exp += exp(logits[unsafe_offset=i] - max_val)
+    var log_z = max_val + log(sum_exp)
+    return logits[unsafe_offset=tid] - log_z
 
 # ─── KV Cache API ────────────────────────────────────────────────────────────
 
