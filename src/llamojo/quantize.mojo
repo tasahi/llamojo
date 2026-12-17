@@ -61,7 +61,9 @@ def encode_f16(f: Float32) -> UInt16:
         half_exp = 0
     if half_exp > 31:
         half_exp = 31
-    var mant = Int(fd * 2048.0)
+    var mant = Int((fd - 1.0) * 1024.0 + 0.5)
+    if mant < 0:
+        mant = 0
     if mant > 1023:
         mant = 1023
     return UInt16(Int(sign) << 15 | half_exp << 10 | mant)

@@ -531,7 +531,7 @@ def test_smollm2_dim960_quantize_and_q5_0_dequant() raises:
     for i in range(960):
         if deq_buf[unsafe_offset=i] != 0.0:
             has_nonzero = True
-        assert_almost_equal(deq_buf[unsafe_offset=i], w_q[unsafe_offset=i], atol=0.5)
+        assert_almost_equal(deq_buf[unsafe_offset=i], w_q[unsafe_offset=i], atol=0.1)
     assert_true(has_nonzero)
 
     deq_buf.unsafe_free()

@@ -71,9 +71,9 @@ flowchart LR
 | **GGUF Converter & Writer** | **Completed** | [`python/llamojo/convert.py`](../python/llamojo/convert.py), [`src/llamojo/gguf.mojo`](../src/llamojo/gguf.mojo) | `_extract_hf_tokenizer_metadata`, `tie_word_embeddings`, `rope_layout`, `gguf_write_fp32_model` |
 | **SmolLM2 Tokenizer** | **Completed** | [`src/llamojo/vocab_gpt2.mojo`](../src/llamojo/vocab_gpt2.mojo), [`src/llamojo/vocab.mojo`](../src/llamojo/vocab.mojo) | `_split_smollm_chunks`, `decode_gpt2_piece`, `llama_vocab.pre_type` |
 | **In-Memory FP32 Weight Binding** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo) | `llama_model_from_memory`, `llama_model_rebind_weights` |
-| **Log-Prob Scoring & Python ABI** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`_lib.py`](../python/llamojo/_lib.py) | `llama_compute_token_logprob`, `n_batch` guard, `last_idx = n - 1`, `llama_init_from_model` 5-arg ABI |
-| **Prefix-Shared KV Cache** | **Completed** | [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`models.mojo`](../src/llamojo/backend/models.mojo), [`kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`llama.mojo`](../src/llamojo/llama.mojo) | `seq_mask` bitmask, `alloc_slot`, `prefix_restore`, `gqa_decode_slots`, multi-seq `llama_decode` |
-| **`dim=960` Quantization** | **Completed** | [`src/llamojo/quantize.mojo`](../src/llamojo/quantize.mojo), [`kernels_quant.mojo`](../src/llamojo/backend/kernels_quant.mojo) | Row-wise `dims[0] % 256 != 0` fallback to `Q5_0`/`Q8_0`/`F32`, `f16_to_f32`, `Q5_0`/`Q4_1` in `dequantize_row` |
+| **Log-Prob Scoring & Python ABI** | **Completed** | [`src/llamojo/llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo), [`python/llamojo/llama.py`](../python/llamojo/llama.py), [`_lib.py`](../python/llamojo/_lib.py) | `llama_compute_token_logprob` (Mojo + C-ABI), `n_batch` guard, `last_idx = n - 1`, `llama_init_from_model` 5-arg ABI |
+| **Prefix-Shared KV Cache** | **Completed** | [`src/llamojo/kv_cache.mojo`](../src/llamojo/kv_cache.mojo), [`models.mojo`](../src/llamojo/backend/models.mojo), [`kernels_attn.mojo`](../src/llamojo/backend/kernels_attn.mojo), [`llama.mojo`](../src/llamojo/llama.mojo), [`c_api.mojo`](../src/llamojo/c_api.mojo) | `seq_mask` bitmask, `alloc_slot`, `prefix_restore` & `seq_cp` (Mojo + C-ABI), `gqa_decode_slots`, multi-seq `llama_decode` |
+| **`dim=960` Quantization** | **Completed** | [`src/llamojo/quantize.mojo`](../src/llamojo/quantize.mojo), [`kernels_quant.mojo`](../src/llamojo/backend/kernels_quant.mojo) | Row-wise `dims[0] % 256 != 0` fallback to `Q5_0`/`Q8_0`/`F32`, `encode_f16` & `quantize_q5_0_row` fixes, `f16_to_f32`, `Q5_0`/`Q4_1` in `dequantize_row` |
 
 ---
 
@@ -133,7 +133,7 @@ flowchart LR
    - Guard `tok_idx < n_batch` in `_emit_dense_outputs` and configure `n_ctx` and `n_batch >= max_seq_len` (up to `8192`).
 4. **Fix Python / C-ABI Mismatches (for Python orchestration & parity tests):**
    - Fix `last_idx = n - 1` in [`python/llamojo/llama.py`](../python/llamojo/llama.py#L600-L601) (`eval`, `sample`, `generate` at lines 600, 622, 653) to match `llama.mojo:780`.
-   - Reconcile `llama_init_from_model` between [`src/llamojo/c_api.mojo`](../src/llamojo/c_api.mojo#L350-L355) (4 args) and [`python/llamojo/_lib.py`](../python/llamojo/_lib.py#L149-L155) / [`python/llamojo/llama.py`](../python/llamojo/llama.py#L294-L296) (5 args with `use_macro_graph`).
+   - Reconcile `llama_init_from_model` between [`src/llamojo/c_api.mojo`](../src/llamojo/c_api.mojo#L350-L355) and [`python/llamojo/_lib.py`](../python/llamojo/_lib.py#L149-L155) / [`python/llamojo/llama.py`](../python/llamojo/llama.py#L294-L296) (5 args with `use_macro_graph`), and export `llama_compute_token_logprob`, `llama_kv_cache_seq_cp`, and `llama_kv_cache_prefix_restore` over the C-ABI.
 
 ---
 
@@ -157,7 +157,7 @@ flowchart LR
 1. **Row-Wise `dims[0] % 256 != 0` Fallback in `src/llamojo/quantize.mojo`:**
    - Quantize 2D matrices row-by-row using `dims[0]`.
    - When `target_qt` is a 256-element K-quant (`Q4_K`, `Q5_K`, `Q6_K`) and `dims[0] % 256 != 0` (every `960`-column weight in `SmolLM2-360M`: `attn_q/k/v/output`, `ffn_gate/up`, `token_embd`), automatically fall back to a 32-element block format (`Q5_0` or `Q8_0`), keeping `ffn_down` (`dims[0] == 2560`) in `Q4_K`/`Q6_K`.
-   - Keep `token_embd.weight` in `Q8_0` / `F16` / `F32`, and fix F16 source decoding at `quantize.mojo:627` to use `f16_to_f32` instead of `val / 1024.0`.
+   - Keep `token_embd.weight` in `Q8_0` / `F16` / `F32`, fix `F16` source decoding (`f16_to_f32`), and fix `encode_f16` mantissa encoding + `quantize_q5_0_row` nibble/high-bit packing (verified at `atol=0.1`).
 2. **Add `Q5_0` to `dequantize_row` in `src/llamojo/backend/kernels_quant.mojo`:**
    - Prevent `_load_token_embedding` from silently zeroing `Q5_0` embeddings.
 

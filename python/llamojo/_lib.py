@@ -158,6 +158,28 @@ def get_lib() -> ctypes.CDLL:
     lib.llama_free.argtypes = [ctypes.c_void_p]
     lib.llama_free.restype = None
 
+    if hasattr(lib, "llama_kv_cache_seq_cp"):
+        lib.llama_kv_cache_seq_cp.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ]
+        lib.llama_kv_cache_seq_cp.restype = None
+
+    if hasattr(lib, "llama_kv_cache_prefix_restore"):
+        lib.llama_kv_cache_prefix_restore.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+        lib.llama_kv_cache_prefix_restore.restype = None
+
+    if hasattr(lib, "llama_compute_token_logprob"):
+        lib.llama_compute_token_logprob.argtypes = [
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int32,
+            ctypes.c_int32,
+        ]
+        lib.llama_compute_token_logprob.restype = ctypes.c_float
+
     # Batch and Inference
     lib.llama_batch_init.argtypes = [ctypes.c_int32, ctypes.c_int32, ctypes.c_int32]
     lib.llama_batch_init.restype = ctypes.c_void_p

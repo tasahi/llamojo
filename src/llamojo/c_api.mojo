@@ -36,7 +36,10 @@ from llamojo import (
     llama_decode as _decode,
     llama_get_logits_ith as _get_logits_ith,
     llama_get_embeddings as _get_embeddings,
+    llama_compute_token_logprob as _compute_token_logprob,
     llama_kv_cache_clear as _kv_cache_clear,
+    llama_kv_cache_seq_cp as _kv_cache_seq_cp,
+    llama_kv_cache_prefix_restore as _kv_cache_prefix_restore,
     llama_state_get_size as _state_get_size,
     llama_state_get_data as _state_get_data,
     llama_state_set_data as _state_set_data,
@@ -437,6 +440,33 @@ def llama_kv_cache_clear(ctx: llama_context_p) abi("c"):
     """ Clear KV cache contents."""
     if Int(ctx) != 0:
         _kv_cache_clear(ctx)
+
+@export
+def llama_kv_cache_seq_cp(
+        ctx: llama_context_p,
+        seq_id_src: llama_seq_id,
+        seq_id_dst: llama_seq_id,
+        p0: llama_pos,
+        p1: llama_pos,
+    ) abi("c"):
+    """ Share KV cache slots from `seq_id_src` with `seq_id_dst` over `[p0, p1)`."""
+    if Int(ctx) != 0:
+        _kv_cache_seq_cp(ctx, seq_id_src, seq_id_dst, p0, p1)
+
+@export
+def llama_kv_cache_prefix_restore(ctx: llama_context_p, prompt_len: llama_pos) abi("c"):
+    """ Free KV cache slots at `pos >= prompt_len`, preserving the shared prompt prefix."""
+    if Int(ctx) != 0:
+        _kv_cache_prefix_restore(ctx, prompt_len)
+
+@export
+def llama_compute_token_logprob(
+        logits: FloatPtr,
+        vocab_size: Int32,
+        target_token: llama_token,
+    ) abi("c") -> Float32:
+    """ Compute `log_softmax(logits)[target_token]` in a single numerically stable pass."""
+    return _compute_token_logprob(logits, Int(vocab_size), target_token)
 
 @export
 def llama_state_get_size(ctx: llama_context_p) abi("c") -> UInt64:
