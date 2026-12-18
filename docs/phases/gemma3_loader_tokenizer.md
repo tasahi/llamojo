@@ -1,16 +1,16 @@
 ---
-title: "Gemma 3: GGUF Loader and Tokenizer"
+title: "Gemma 3: GGUF Loader, Tokenizer and Forward Pass"
 type: "reference"
-status: "Completed (loader and tokenizer; forward pass not implemented)"
+status: "Completed"
 date: "2026-12-18"
 ---
 
-# Gemma 3: GGUF loader and tokenizer
+# Gemma 3: GGUF loader, tokenizer and forward pass
 
-This step lets llamojo load `gemma3` GGUF files and tokenize exactly as Hugging Face does. It is the
-first step toward training Gemma 3 270M on multilingual Countdown in Learn-Reinfor. **The forward
-pass is not implemented yet:** `llama_decode` returns -1 for a `gemma3` model, so it never runs the
-Llama path and returns wrong logits.
+llamojo loads `gemma3` GGUF files, tokenizes exactly as Hugging Face does, and decodes in the
+batched paths: single-sequence prefill and the multi-sequence path used by Learn-Reinfor rollouts.
+This is the inference side of training Gemma 3 270M on multilingual Countdown. Training (ggojo) is
+not covered here.
 
 Test model: `gemma-3-270m-it` as `data/gemma-3-270m-it-Q8_0.gguf` (ggml-org, converted by llama.cpp)
 and `data/gemma-3-270m-it-F16.gguf` (unsloth). Neither is gated on Hugging Face. Use is subject to the
@@ -50,7 +50,6 @@ Gemma terms.
     4B and larger scale only the global layers, which is not implemented.
 
   The tensors themselves were already bound by name for every architecture.
-- `llama_decode` refuses `gemma3` until the forward pass exists.
 
 ## Tokenizer
 
@@ -90,7 +89,6 @@ The BPE merging is the existing SentencePiece score path (`tokenize_spm`).
   - every config value and the per-layer plan (global at 5, 11 and 17);
   - every tensor bound, with the weight types;
   - the F16 file too;
-  - `llama_decode` returns -1;
   - a Llama-shaped file labelled `gemma3` fails to load.
 - **Tokenizer:**
   - 318 cases in `tests/fixtures/gemma3_tokenizer_cases.tsv`, written by
@@ -115,16 +113,64 @@ The BPE merging is the existing SentencePiece score path (`tokenize_spm`).
   change on chat-template, Spanish, whitespace and code samples. The local TinyLlama files are empty,
   so no other SentencePiece model was compared.
 
-## Next: the forward pass
+## Forward pass
 
-Not done here:
-- embedding × √640;
-- Q/K RMSNorm per head;
-- post-attention and post-FFN norms;
-- the GELU-tanh gate;
-- per-layer RoPE base and sliding window;
-- query scale 1/16.
+Gemma 3 runs in `forward_dense_batch` (`backend/models_batch.mojo`) behind `cfg.arch == "gemma3"`,
+with the same matrix-matrix layout and KV cache as the Llama models.
 
-It should go into the batched multi-sequence path (`_decode_multi_seq_batched`), which Learn-Reinfor's
-rollouts and reference scorer use, not into the single-token Gemma 4 path. Countdown sequences are
-about 350 tokens, under the 512 window, so the sliding window never cuts anything there.
+| Step | Gemma 3 |
+|---|---|
+| Embedding | Token embeddings × √640 (`cfg.embd_scale`), in `_load_token_embedding`. Embeddings passed in `batch.embd` are not scaled, as in llama.cpp |
+| Q and K | RMSNorm per head (`attn_q_norm`, `attn_k_norm`), then NeoX RoPE with the layer's base (`g4_rope_theta`). `rope_type` is set to NeoX for `gemma3` |
+| Attention | Scale `cfg.query_scale` (1/16). Sliding layers keep the keys in (pos − 512, pos]; global layers keep all |
+| Attention output | `attn_output`, then RMSNorm (`post_attention_norm`), then the residual add |
+| FFN | `ffn_norm`, gate and up, tanh-GELU(gate) × up, down, RMSNorm (`post_ffw_norm`), then the residual add |
+| Output | Final RMSNorm and the tied LM head; no logit softcap |
+
+The KV cache is laid out in one of two ways:
+- **Position-indexed (single sequence):** the window is applied per layer inside `gqa_decode_head`.
+- **Slot-indexed (multi-sequence):** `_decode_multi_seq_batched` collects two slot lists per token,
+  all of the sequence's keys for the global layers and the windowed ones for the sliding layers.
+  `forward_dense_batch` takes the second list through `attn_slots_swa` / `n_attn_slots_swa`.
+  `_collect_attn_slots` has a `window` argument for this.
+
+`llama_decode` sends every Gemma 3 batch, including single tokens, through these batched paths, never
+the per-token `forward_layer_dense`.
+
+**Checks** (`test_forward` and `test_generate` in `tests/test_gemma3.mojo`):
+- **Reference:** `tools/gemma3_reference_logits.py` is an independent float64 NumPy forward pass
+  written from the HF `Gemma3ForCausalLM` computation, reading the F16 GGUF weights. Its greedy
+  answers are "The capital of France is Paris." and "La capital de España es Madrid."
+  `tests/fixtures/gemma3_reference_logits.tsv` stores its top-20 and 64 fixed logits at 25 positions:
+  - every position of the chat prompt;
+  - positions 0 to 599 of a 600-token text (0, 1, 100, 300, 511, 512, 513, 540, 599), past the window.
+- **Error:** with the F16 model, the largest logit error is **1.3e-4** in both the single-sequence
+  and the multi-sequence path (tolerance 2e-3), and the argmax agrees everywhere.
+- **Batch independence:** multi-sequence decoding one token per batch gives bit-identical logits to
+  32-token interleaved batches.
+- **Generation:** greedy decoding with the Q8_0 model answers "Paris" and "Madrid" and stops at
+  `<end_of_turn>`.
+- **Mutations** (each caught):
+  - no sliding window (error 6.1, argmax unchanged, so logits must be compared and not only argmax);
+  - the multi-sequence path ignoring the sliding-window list (only that path fails);
+  - one RoPE base for all layers;
+  - SiLU instead of GELU;
+  - no post-norms.
+
+**Speed** (i7-1255U, 2 workers), for a 150-token prompt copied to 32 sequences, then 32 tokens per step
+with logits:
+
+| Model | Prefill, 150 tokens | Decode step, 32 sequences |
+|---|---:|---:|
+| Gemma 3 270M Q8_0 | 0.83 s | 0.42 s |
+| Gemma 3 270M F16 | 0.85 s | 0.41 s |
+| SmolLM2 135M Q4_K_M | 1.41 s | 0.30 s |
+
+Rollouts should therefore take about 1.4× as long per token as with SmolLM2. The LM head over 262,144
+tokens dominates each decode step. The prefill is faster because Gemma 3 has 18 layers to SmolLM2's 30.
+
+**Not done:**
+- Linear RoPE scaling of the global layers (4B and larger; the loader rejects it).
+- Training: the ggojo block and the ggojo→llamojo bridge for the new tensors.
+- Countdown prompts are about 350 tokens, under the window, so in Learn-Reinfor the sliding layers
+  see the same keys as the global ones.

@@ -1,9 +1,20 @@
-""" Batched prefill and multi-sequence decoding for dense decoders (Llama, Mistral, Ministral).
+""" Batched prefill and multi-sequence decoding for dense decoders (Llama, Mistral, Ministral, Gemma 3).
 
 Runs up to `n_tok` tokens through all layers together, so every weight matrix is read once per
 batch rather than once per token (matrix-matrix instead of matrix-vector). Same math and same KV
 cache layout as `forward_layer_dense`. The tokens may belong to different sequences when the KV
 slots are passed explicitly (one GRPO rollout step = one batch with the next token of every sequence).
+
+Gemma 3 (`cfg.arch == "gemma3"`) runs through the same loop with its own steps:
+- per-head RMSNorm of Q and K before RoPE;
+- NeoX RoPE with the layer's base (`g4_rope_theta`: 1e4 on sliding layers, 1e6 on global ones);
+- query scale `cfg.query_scale`;
+- a sliding window on the sliding layers only;
+- RMSNorm of the attention and FFN outputs (`post_attention_norm`, `post_ffw_norm`) before each residual add;
+- a tanh-GELU gate in place of SiLU.
+
+The embedding scale is applied when the embeddings are loaded (`llama.mojo`). GGUF norm weights already
+hold Gemma's `1 + w`.
 """
 
 from std.memory import Pointer, unsafe_memcpy, unsafe_memset_zero
@@ -12,7 +23,7 @@ from max.algorithm import parallelize
 
 from ..types import ModelConfig, null_ptr
 from .threadpool import LlamaPoolSharedPtr, llama_barrier, chunk_start, chunk_end
-from .kernels_norm_rope import rms_norm, fused_silu_mul
+from .kernels_norm_rope import rms_norm, fused_silu_mul, fused_gelu_mul, rms_norm_per_head, apply_rope_neox
 from .kernels_quant import BytePtr, FloatPtr, quantize_row_q8_k
 from .kernels_gemm_quant import gemm_quant_rows
 from .kernels_attn import gqa_decode_head, gqa_decode_head_slots
@@ -36,6 +47,16 @@ def dense_batch_supported(layers: Pointer[LayerWeights, MutUntrackedOrigin], n_l
     return True
 
 
+def _add_normed_rows(x: FloatPtr, src: FloatPtr, w: FloatPtr, dim: Int, eps: Float32, t0: Int, t1: Int):
+    """ x[t] += rms_norm(src[t]) * w for rows t in [t0, t1); `src` is normalized in place (Gemma post-norm)."""
+    for t in range(t0, t1):
+        var s_row = src.unsafe_offset(t * dim)
+        rms_norm(s_row, s_row, w, dim, eps)
+        var x_row = x.unsafe_offset(t * dim)
+        for i in range(dim):
+            x_row[unsafe_offset=i] += s_row[unsafe_offset=i]
+
+
 def forward_dense_batch(
     layers: Pointer[LayerWeights, MutUntrackedOrigin],
     cfg: ModelConfig,
@@ -49,14 +70,20 @@ def forward_dense_batch(
     kv_slots: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
     attn_slots: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
     n_attn_slots: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
+    attn_slots_swa: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
+    n_attn_slots_swa: Pointer[Int32, MutUntrackedOrigin] = null_ptr[Int32](),
 ):
     """ x[n_tok, hidden_dim] holds token embeddings on entry and final hidden states on return.
 
     By default the KV cache is indexed by position. With `kv_slots`, token `t` writes its K/V to slot
     `kv_slots[t]` and attends the `n_attn_slots[t]` slots listed from `attn_slots[t * max_ctx]`
     (sliding window already applied). Slots must be distinct within the batch.
+
+    Gemma 3 has sliding and global layers. With slots, `attn_slots` is the global list (no window)
+    and `attn_slots_swa` / `n_attn_slots_swa` the sliding-window list used by the sliding layers.
     """
     var by_slot = Int(kv_slots) != 0
+    var g3 = cfg.arch == "gemma3"
     var workers = sh[].workers
     var dim = cfg.hidden_dim
     var ff = cfg.intermediate_dim
@@ -73,6 +100,7 @@ def forward_dense_batch(
     var up = unsafe_alloc[Float32](n_tok * ff)
     var q8 = unsafe_alloc[UInt8](n_tok * q8_stride)
     var scores = unsafe_alloc[Float32](workers * max_ctx)
+    var proj = unsafe_alloc[Float32](n_tok * dim) if g3 else null_ptr[Float32]()  # o / down output before its norm
     unsafe_memset_zero(q8, n_tok * q8_stride)
 
     def worker_fn(wid: Int) {imm}:
@@ -105,31 +133,46 @@ def forward_dense_batch(
             for t in range(t0, t1):
                 var pos = Int(positions[unsafe_offset=t])
                 var k_row = k.unsafe_offset(t * kv_dim)
-                apply_dense_rope(cfg, q.unsafe_offset(t * q_dim), k_row, pos)
+                if g3:
+                    var q_row = q.unsafe_offset(t * q_dim)
+                    rms_norm_per_head(q_row, lw.attn_q_norm, cfg.n_heads, cfg.head_dim, cfg.norm_eps)
+                    rms_norm_per_head(k_row, lw.attn_k_norm, cfg.n_kv_heads, cfg.head_dim, cfg.norm_eps)
+                    apply_rope_neox(q_row, k_row, cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, pos, lw.g4_rope_theta, 1.0)
+                else:
+                    apply_dense_rope(cfg, q.unsafe_offset(t * q_dim), k_row, pos)
                 var slot = Int(kv_slots[unsafe_offset=t]) if by_slot else pos
                 unsafe_memcpy(dest=cache_k.unsafe_offset(slot * kv_dim), src=k_row, count=kv_dim)
                 unsafe_memcpy(dest=cache_v.unsafe_offset(slot * kv_dim), src=v.unsafe_offset(t * kv_dim), count=kv_dim)
             llama_barrier(sh)  # every key of the batch is cached before any query attends
 
             # 4. Causal attention, (token, head) pairs interleaved over workers
+            var window = cfg.sliding_window
+            var slots = attn_slots
+            var n_slots = n_attn_slots
+            if g3:
+                window = cfg.sliding_window if lw.g4_is_swa else 0
+                if lw.g4_is_swa and Int(attn_slots_swa) != 0:
+                    slots = attn_slots_swa
+                    n_slots = n_attn_slots_swa
             var task = wid
             while task < n_tok * cfg.n_heads:
                 var t = task // cfg.n_heads
                 var h = task % cfg.n_heads
                 var pos = Int(positions[unsafe_offset=t])
+                var scale = cfg.query_scale if g3 else dense_attn_scale(cfg, pos)
                 if by_slot:
                     gqa_decode_head_slots(
                         q.unsafe_offset(t * q_dim), cache_k, cache_v, scores.unsafe_offset(wid * max_ctx),
                         att_out.unsafe_offset(t * q_dim + h * cfg.head_dim), h,
-                        attn_slots.unsafe_offset(t * max_ctx), Int(n_attn_slots[unsafe_offset=t]),
-                        cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn_scale=dense_attn_scale(cfg, pos),
+                        slots.unsafe_offset(t * max_ctx), Int(n_slots[unsafe_offset=t]),
+                        cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, attn_scale=scale,
                     )
                 else:
                     gqa_decode_head(
                         q.unsafe_offset(t * q_dim), cache_k, cache_v, scores.unsafe_offset(wid * max_ctx),
                         att_out.unsafe_offset(t * q_dim + h * cfg.head_dim), h, pos,
                         cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, max_ctx,
-                        sliding_window=cfg.sliding_window, attn_scale=dense_attn_scale(cfg, pos),
+                        sliding_window=window, attn_scale=scale,
                     )
                 task += workers
             llama_barrier(sh)
@@ -141,7 +184,12 @@ def forward_dense_batch(
             llama_barrier(sh)
             var d0 = chunk_start(dim, wid, workers)
             var d1 = chunk_end(dim, wid, workers)
-            gemm_quant_rows(lw.dtype_o, lw.wo, d0, d1, q_dim, att_out, q_dim, q8, q8_stride, n_tok, x, dim, add=True)
+            if g3:
+                gemm_quant_rows(lw.dtype_o, lw.wo, d0, d1, q_dim, att_out, q_dim, q8, q8_stride, n_tok, proj, dim)
+                llama_barrier(sh)
+                _add_normed_rows(x, proj, lw.post_attention_norm, dim, cfg.norm_eps, t0, t1)
+            else:
+                gemm_quant_rows(lw.dtype_o, lw.wo, d0, d1, q_dim, att_out, q_dim, q8, q8_stride, n_tok, x, dim, add=True)
             llama_barrier(sh)
 
             # 6. FFN RMSNorm + gate / up projections
@@ -160,11 +208,19 @@ def forward_dense_batch(
             # 7. SwiGLU, then down projection + residual
             for t in range(t0, t1):
                 var g_row = gate.unsafe_offset(t * ff)
-                fused_silu_mul(g_row, up.unsafe_offset(t * ff), g_row, ff)
+                if g3:
+                    fused_gelu_mul(g_row, up.unsafe_offset(t * ff), g_row, ff)
+                else:
+                    fused_silu_mul(g_row, up.unsafe_offset(t * ff), g_row, ff)
                 if ff % 256 == 0:
                     quantize_row_q8_k(g_row, q8.unsafe_offset(t * q8_stride), ff)
             llama_barrier(sh)
-            gemm_quant_rows(lw.dtype_down, lw.w_down, d0, d1, ff, gate, ff, q8, q8_stride, n_tok, x, dim, add=True)
+            if g3:
+                gemm_quant_rows(lw.dtype_down, lw.w_down, d0, d1, ff, gate, ff, q8, q8_stride, n_tok, proj, dim)
+                llama_barrier(sh)
+                _add_normed_rows(x, proj, lw.post_ffw_norm, dim, cfg.norm_eps, t0, t1)
+            else:
+                gemm_quant_rows(lw.dtype_down, lw.w_down, d0, d1, ff, gate, ff, q8, q8_stride, n_tok, x, dim, add=True)
             llama_barrier(sh)
 
     if workers == 1:
@@ -181,6 +237,8 @@ def forward_dense_batch(
     up.unsafe_free()
     q8.unsafe_free()
     scores.unsafe_free()
+    if g3:
+        proj.unsafe_free()
 
 
 def lm_head_batch(

@@ -437,6 +437,7 @@ struct GGUFContext(Movable):
         # Gemma 3 (llama.cpp `LLM_ARCH_GEMMA3`): with a sliding window, every 6th layer is global
         # (RoPE base `rope.freq_base`) and the others slide (base 10,000, no RoPE scaling).
         if arch == "gemma3":
+            cfg.rope_type = 2  # NeoX (half-split), as llama.cpp uses for Gemma; Q/K are not permuted
             cfg.head_dim_swa = cfg.head_dim
             cfg.rope_theta_swa = self.get_float("gemma3.rope.freq_base_swa", 10000.0)
             cfg.logit_softcap = self.get_float("gemma3.final_logit_softcapping", 0.0)

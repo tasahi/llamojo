@@ -5,6 +5,11 @@ skipped with a message when the file is missing. `data/gemma-3-270m-it-F16.gguf`
 present, is loaded too. Tokenizer cases come from `tests/fixtures/gemma3_tokenizer_cases.tsv`
 (`GEMMA3_TOKENIZER_CASES` overrides it), written by `tools/gen_gemma3_tokenizer_cases.py` from the
 Hugging Face `tokenizer.json`.
+
+The forward pass is checked against `tests/fixtures/gemma3_reference_logits.tsv`, written by
+`tools/gemma3_reference_logits.py` (float64 NumPy, F16 weights). It covers a chat prompt and a
+600-token text that goes past the 512-token sliding window, in the single-sequence and the
+multi-sequence paths, plus a greedy-generation check.
 """
 
 from std.os import getenv
@@ -26,8 +31,11 @@ from llamojo import (
     llama_init_from_model,
     llama_free,
     llama_decode,
+    llama_batch_init,
     llama_batch_get_one,
     llama_batch_free,
+    llama_get_logits_ith,
+    llama_kv_cache_clear,
     llama_token,
     llama_vocab,
     llama_vocab_p,
@@ -108,20 +116,6 @@ def test_loader() raises:
         mean += Float64(model[].layers[0].attn_q_norm[unsafe_offset=i])
     print("  layer 0 attn_q_norm mean:", mean / 256)
 
-    # The forward pass is not implemented: decoding must refuse instead of running the Llama path.
-    var cparams = llama_context_default_params()
-    cparams.n_ctx = 64
-    cparams.n_batch = 16
-    var ctx = llama_init_from_model(model, cparams)
-    assert_true(Int(ctx) != 0)
-    var toks = unsafe_alloc[llama_token](2)
-    toks[unsafe_offset=0] = 2
-    toks[unsafe_offset=1] = 9259
-    var batch = llama_batch_get_one(toks, n_tokens=2)
-    assert_equal(llama_decode(ctx, batch), -1)
-    llama_batch_free(batch)
-    toks.unsafe_free()
-    llama_free(ctx)
     llama_model_free(model)
 
     var f16 = String("data/gemma-3-270m-it-F16.gguf")
@@ -131,7 +125,7 @@ def test_loader() raises:
         assert_equal(m16[].layers[0].dtype_q, GGMLType.F16)
         llama_model_free(m16)
         print("  F16 file checked too")
-    print("  ✓ config, per-layer plan, tensor binding and decode guard")
+    print("  ✓ config, per-layer plan and tensor binding")
 
 
 def test_loader_rejects_bad_file() raises:
@@ -258,6 +252,317 @@ def test_tokenizer() raises:
     print("  ✓ token ids and detokenized text match Hugging Face")
 
 
+struct RefRow(Copyable, Movable):
+    """ Reference logits of one position: the top-20 and 64 fixed vocabulary entries."""
+    var seq: Int
+    var pos: Int
+    var ids: List[Int]
+    var logits: List[Float64]
+    var top1: Int
+    var top_gap: Float64  # top-1 minus top-2 logit
+
+    def __init__(out self, seq: Int, pos: Int):
+        self.seq = seq
+        self.pos = pos
+        self.ids = List[Int]()
+        self.logits = List[Float64]()
+        self.top1 = -1
+        self.top_gap = 0.0
+
+
+def _parse_pairs(col: StringSlice, mut row: RefRow, is_top: Bool) raises:
+    var items = col.split(" ")
+    for i in range(len(items)):
+        var kv = items[i].split(":")
+        row.ids.append(Int(kv[0]))
+        row.logits.append(Float64(kv[1]))
+        if is_top and i == 0:
+            row.top1 = Int(kv[0])
+        if is_top and i == 1:
+            row.top_gap = row.logits[0] - Float64(kv[1])
+
+
+def _load_reference(path: String, mut seqs: List[List[llama_token]], mut rows: List[RefRow]) raises:
+    var text: String
+    with open(path, "r") as f:
+        text = f.read()
+    var lines = text.split("\n")
+    for li in range(len(lines)):
+        if lines[li].byte_length() == 0:
+            continue
+        var cols = lines[li].split("\t")
+        if cols[0] == "tokens":
+            seqs.append(_parse_ids(cols[2]))
+            continue
+        var row = RefRow(Int(cols[0]), Int(cols[1]))
+        _parse_pairs(cols[2], row, True)
+        _parse_pairs(cols[3], row, False)
+        rows.append(row^)
+
+
+def _wanted(rows: List[RefRow], seq: Int, pos: Int) -> Int:
+    """ Index of the reference row for (seq, pos), or -1."""
+    for i in range(len(rows)):
+        if rows[i].seq == seq and rows[i].pos == pos:
+            return i
+    return -1
+
+
+struct ErrStats(Copyable, Movable):
+    var max_err: Float64
+    var n_checked: Int
+    var argmax_bad: Int
+
+    def __init__(out self):
+        self.max_err = 0.0
+        self.n_checked = 0
+        self.argmax_bad = 0
+
+
+def _check_row(row: RefRow, logits: Pointer[Float32, MutUntrackedOrigin], vocab: Int, mut st: ErrStats):
+    for i in range(len(row.ids)):
+        var e = abs(Float64(logits[unsafe_offset=row.ids[i]]) - row.logits[i])
+        st.max_err = max(st.max_err, e)
+    var best = 0
+    for v in range(1, vocab):
+        if logits[unsafe_offset=v] > logits[unsafe_offset=best]:
+            best = v
+    if best != row.top1 and row.top_gap > 1e-2:
+        st.argmax_bad += 1
+    st.n_checked += 1
+
+
+comptime CHUNK = 64
+
+
+def _decode_single(model: llama_model_p, seqs: List[List[llama_token]], rows: List[RefRow],
+                   mut st: ErrStats) raises:
+    """ Each sequence alone in a fresh cache, in chunks of up to CHUNK tokens (position-indexed path)."""
+    var cparams = llama_context_default_params()
+    cparams.n_ctx = 1024
+    cparams.n_batch = CHUNK
+    var ctx = llama_init_from_model(model, cparams)
+    for s in range(len(seqs)):
+        llama_kv_cache_clear(ctx)
+        var n = len(seqs[s])
+        var start = 0
+        while start < n:
+            var m = min(CHUNK, n - start)
+            var batch = llama_batch_init(Int32(m), 0, 1)
+            for t in range(m):
+                batch.token[unsafe_offset=t] = seqs[s][start + t]
+                batch.pos[unsafe_offset=t] = Int32(start + t)
+                batch.logits[unsafe_offset=t] = Int8(1) if _wanted(rows, s, start + t) >= 0 else Int8(0)
+            assert_equal(llama_decode(ctx, batch), 0)
+            for t in range(m):
+                var r = _wanted(rows, s, start + t)
+                if r >= 0:
+                    _check_row(rows[r], llama_get_logits_ith(ctx, Int32(t)), 262144, st)
+            llama_batch_free(batch)
+            start += m
+    llama_free(ctx)
+
+
+def _decode_multi(model: llama_model_p, seqs: List[List[llama_token]], rows: List[RefRow],
+                  one_at_a_time: Bool, mut st: ErrStats,
+                  mut saved: List[List[Float32]]) raises:
+    """ Both sequences in one cache as seq ids 1 and 2 (slot path), interleaved in each batch.
+
+    Each batch takes up to CHUNK / 2 next tokens of every unfinished sequence; with `one_at_a_time`
+    every batch holds a single token. Logits at the reference positions are appended to `saved`.
+    """
+    var cparams = llama_context_default_params()
+    cparams.n_ctx = 1024
+    cparams.n_batch = CHUNK
+    var ctx = llama_init_from_model(model, cparams)
+    var done = List[Int]()
+    for _ in range(len(seqs)):
+        done.append(0)
+    var total = 0
+    for s in range(len(seqs)):
+        total += len(seqs[s])
+    var n_done = 0
+    while n_done < total:
+        var b_seq = List[Int]()
+        var b_pos = List[Int]()
+        var per = 1 if one_at_a_time else CHUNK // 2
+        for s in range(len(seqs)):
+            var k = 0
+            while k < per and done[s] < len(seqs[s]):
+                b_seq.append(s)
+                b_pos.append(done[s])
+                done[s] += 1
+                k += 1
+            if one_at_a_time and len(b_seq) > 0:
+                break
+        var m = len(b_seq)
+        var batch = llama_batch_init(Int32(m), 0, 1)
+        for t in range(m):
+            batch.token[unsafe_offset=t] = seqs[b_seq[t]][b_pos[t]]
+            batch.pos[unsafe_offset=t] = Int32(b_pos[t])
+            batch.seq_id[unsafe_offset=t][unsafe_offset=0] = Int32(b_seq[t] + 1)
+            batch.logits[unsafe_offset=t] = Int8(1) if _wanted(rows, b_seq[t], b_pos[t]) >= 0 else Int8(0)
+        assert_equal(llama_decode(ctx, batch), 0)
+        for t in range(m):
+            var r = _wanted(rows, b_seq[t], b_pos[t])
+            if r >= 0:
+                var lg = llama_get_logits_ith(ctx, Int32(t))
+                _check_row(rows[r], lg, 262144, st)
+                var keep = List[Float32]()
+                for i in range(len(rows[r].ids)):
+                    keep.append(lg[unsafe_offset=rows[r].ids[i]])
+                saved.append(keep^)
+        llama_batch_free(batch)
+        n_done += m
+    llama_free(ctx)
+
+
+def test_forward() raises:
+    var f16 = String("data/gemma-3-270m-it-F16.gguf")
+    if not exists(f16):
+        print("SKIP Gemma 3 forward: " + f16 + " not found (unsloth/gemma-3-270m-it-GGUF)")
+        return
+    print("Gemma 3 forward pass against the float64 reference (F16 weights)...")
+    var seqs = List[List[llama_token]]()
+    var rows = List[RefRow]()
+    _load_reference("tests/fixtures/gemma3_reference_logits.tsv", seqs, rows)
+    assert_equal(len(seqs), 2)
+    assert_equal(len(seqs[1]), 600)
+    var model = _load(f16)
+    var tol = 2e-3
+
+    var st = ErrStats()
+    _decode_single(model, seqs, rows, st)
+    print("  single-sequence path:", st.n_checked, "positions, max |logit error|", st.max_err,
+          " argmax differs:", st.argmax_bad)
+    assert_equal(st.n_checked, len(rows))
+    assert_true(st.max_err < tol, "single-sequence logits differ from the reference")
+    assert_equal(st.argmax_bad, 0)
+
+    var st_b = ErrStats()
+    var saved_b = List[List[Float32]]()
+    _decode_multi(model, seqs, rows, False, st_b, saved_b)
+    print("  multi-sequence path (batched):", st_b.n_checked, "positions, max |logit error|", st_b.max_err,
+          " argmax differs:", st_b.argmax_bad)
+    assert_true(st_b.max_err < tol, "multi-sequence logits differ from the reference")
+    assert_equal(st_b.argmax_bad, 0)
+
+    var st_1 = ErrStats()
+    var saved_1 = List[List[Float32]]()
+    _decode_multi(model, seqs, rows, True, st_1, saved_1)
+    # Same rows, possibly in a different order: compare by (seq, pos) through the reference order.
+    var same = len(saved_b) == len(saved_1)
+    var n_rows_cmp = 0
+    if same:
+        # Both runs visit each sequence's positions in increasing order; reorder by row index.
+        var order_b = _visit_order(rows, seqs, False)
+        var order_1 = _visit_order(rows, seqs, True)
+        for i in range(len(order_b)):
+            var j = -1
+            for k in range(len(order_1)):
+                if order_1[k] == order_b[i]:
+                    j = k
+            for e in range(len(saved_b[i])):
+                if saved_b[i][e] != saved_1[j][e]:
+                    same = False
+            n_rows_cmp += 1
+    print("  multi-sequence one token per batch vs batched: bit-identical =", same, "(", n_rows_cmp, "positions )")
+    assert_true(same, "multi-sequence logits depend on the batch composition")
+    llama_model_free(model)
+    print("  ✓ logits match the reference in both paths; window positions 512+ included")
+
+
+def _visit_order(rows: List[RefRow], seqs: List[List[llama_token]], one_at_a_time: Bool) -> List[Int]:
+    """ Reference-row indices in the order `_decode_multi` reaches them."""
+    var out = List[Int]()
+    var done = List[Int]()
+    for _ in range(len(seqs)):
+        done.append(0)
+    var left = 0
+    for s in range(len(seqs)):
+        left += len(seqs[s])
+    while left > 0:
+        var per = 1 if one_at_a_time else CHUNK // 2
+        var took = False
+        for s in range(len(seqs)):
+            var k = 0
+            while k < per and done[s] < len(seqs[s]):
+                var r = _wanted(rows, s, done[s])
+                if r >= 0:
+                    out.append(r)
+                done[s] += 1
+                left -= 1
+                k += 1
+                took = True
+            if one_at_a_time and took:
+                break
+    return out^
+
+
+def test_generate() raises:
+    """ Greedy decoding of the chat prompt, one token per step, stopping at <end_of_turn>."""
+    print("Gemma 3 greedy generation (Q8_0)...")
+    var model = _load(_gguf_path())
+    var vocab = unsafe_alloc[llama_vocab](1)
+    vocab.unsafe_write(llama_vocab(model[].gguf))
+    var cparams = llama_context_default_params()
+    cparams.n_ctx = 256
+    cparams.n_batch = 64
+    var ctx = llama_init_from_model(model, cparams)
+    var prompts = List[String]()
+    prompts.append("What is the capital of France?")
+    prompts.append("¿Cuál es la capital de España?")
+    var want = List[String]()
+    want.append("Paris")
+    want.append("Madrid")
+    var out_buf = unsafe_alloc[UInt8](4096)
+    for p in range(len(prompts)):
+        llama_kv_cache_clear(ctx)
+        var chat = "<start_of_turn>user\n" + prompts[p] + "<end_of_turn>\n<start_of_turn>model\n"
+        var ids = tokenize_text(vocab, chat, True, True)
+        var batch = llama_batch_init(Int32(len(ids)), 0, 1)
+        for t in range(len(ids)):
+            batch.token[unsafe_offset=t] = ids[t]
+            batch.pos[unsafe_offset=t] = Int32(t)
+            batch.logits[unsafe_offset=t] = Int8(1) if t == len(ids) - 1 else Int8(0)
+        assert_equal(llama_decode(ctx, batch), 0)
+        llama_batch_free(batch)
+        var logit_idx = len(ids) - 1
+        var gen = List[llama_token]()
+        var pos = len(ids)
+        for _ in range(24):
+            var lg = llama_get_logits_ith(ctx, Int32(logit_idx))
+            var best = 0
+            for v in range(1, 262144):
+                if lg[unsafe_offset=v] > lg[unsafe_offset=best]:
+                    best = v
+            if llama_vocab_is_eog(vocab, Int32(best)):
+                break
+            gen.append(Int32(best))
+            var one = llama_batch_init(1, 0, 1)
+            one.token[unsafe_offset=0] = Int32(best)
+            one.pos[unsafe_offset=0] = Int32(pos)
+            one.logits[unsafe_offset=0] = 1
+            assert_equal(llama_decode(ctx, one), 0)
+            llama_batch_free(one)
+            pos += 1
+            logit_idx = 0
+        var tok_buf = unsafe_alloc[llama_token](max(len(gen), 1))
+        for k in range(len(gen)):
+            tok_buf[unsafe_offset=k] = gen[k]
+        var n_out = llama_detokenize(vocab, tok_buf, Int32(len(gen)), out_buf, 4096, True, False)
+        tok_buf.unsafe_free()
+        var reply = String(unsafe_from_utf8=Span(unsafe_ptr=out_buf, length=Int(max(n_out, 0))))
+        print("  " + prompts[p] + " ->", repr(reply))
+        assert_true(want[p] in reply, "expected " + want[p])
+    out_buf.unsafe_free()
+    llama_free(ctx)
+    vocab.unsafe_deinit_pointee()
+    vocab.unsafe_free()
+    llama_model_free(model)
+    print("  ✓ sensible English and Spanish answers, stops at <end_of_turn>")
+
+
 def main() raises:
     llama_backend_init()
     if not exists(_gguf_path()):
@@ -266,4 +571,6 @@ def main() raises:
     test_loader()
     test_loader_rejects_bad_file()
     test_tokenizer()
-    print("All Gemma 3 loader and tokenizer tests passed")
+    test_forward()
+    test_generate()
+    print("All Gemma 3 tests passed")
