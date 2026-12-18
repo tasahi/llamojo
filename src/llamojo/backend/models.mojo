@@ -90,7 +90,8 @@ struct LayerWeights(ImplicitlyCopyable, Copyable, Movable):
     var dtype_inp_gate: UInt32
     var dtype_proj: UInt32
 
-    # Gemma 4 per-layer shape, read from GGUF metadata (`gemma4_apply_layer_plan` in llama.mojo)
+    # Gemma 3 / Gemma 4 per-layer shape, read from GGUF metadata (`gemma3_apply_layer_plan` and
+    # `gemma4_apply_layer_plan` in llama.mojo)
     var g4_is_swa: Bool          # sliding-window layer (attention.sliding_window_pattern)
     var g4_n_heads: Int          # attention.head_count[l]
     var g4_n_kv_heads: Int       # attention.head_count_kv[l]

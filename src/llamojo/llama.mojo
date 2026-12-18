@@ -346,6 +346,93 @@ def _gguf_layer_int(gguf: GGUFContext, key: String, l: Int, default: Int) -> Int
     return gguf.get_int(key, default)
 
 
+def _gemma3_check_tensor(gguf: GGUFContext, name: String, d0: Int, d1: Int) raises:
+    """ Raise unless tensor `name` exists with shape `[d0]` (`d1 == 0`) or `[d0, d1]` (GGUF order)."""
+    if not gguf.has_tensor(name):
+        raise Error("gemma3: missing tensor " + name)
+    var t = gguf.get_tensor(name)
+    var want_dims = 1 if d1 == 0 else 2
+    var ok = Int(t.n_dims) == want_dims and Int(t.dims[0]) == d0
+    if ok and want_dims == 2:
+        ok = Int(t.dims[1]) == d1
+    if not ok:
+        var got = String(t.dims[0])
+        if Int(t.n_dims) > 1:
+            got += " x " + String(t.dims[1])
+        var want = String(d0) if d1 == 0 else String(d0) + " x " + String(d1)
+        raise Error("gemma3: " + name + " has shape " + got + ", expected " + want)
+
+
+def gemma3_apply_layer_plan(mut model: llama_model) raises:
+    """ Fill the per-layer plan (`LayerWeights.g4_*`) for Gemma 3 and check every tensor's shape.\n
+    Gemma 3 layers all share one shape; they differ only in attention kind. With
+    `attention.sliding_window` set, layer `l` is global when `(l + 1) % swa_period == 0`
+    (llama.cpp `set_swa_pattern(6)`: layers 5, 11, 17 of 18) and slides otherwise; a per-layer
+    `attention.sliding_window_pattern` array (non-zero = sliding) overrides that. Global layers use
+    `rope.freq_base` (1e6) and sliding ones `rope_theta_swa` (1e4). Every layer writes its own KV.
+    """
+    ref gguf = model.gguf
+    var cfg = model.config
+    var d = cfg.hidden_dim
+    var hd = cfg.head_dim
+    var n_q = cfg.n_heads
+    var n_kv = cfg.n_kv_heads
+    var ffn = cfg.intermediate_dim
+    if d <= 0 or hd <= 0 or n_q <= 0 or n_kv <= 0 or ffn <= 0 or cfg.n_layers <= 0:
+        raise Error("gemma3: incomplete metadata (embedding_length, key_length, head_count[_kv], "
+                    + "feed_forward_length, block_count)")
+    if n_q % n_kv != 0:
+        raise Error("gemma3: head_count " + String(n_q) + " is not a multiple of head_count_kv " + String(n_kv))
+    var v_len = gguf.get_int("gemma3.attention.value_length", hd)
+    if v_len != hd:
+        raise Error("gemma3: value_length " + String(v_len) + " differs from key_length " + String(hd))
+    if cfg.rope_freq_scale != 1.0 or cfg.rope_scaling_type != 0:
+        raise Error("gemma3: RoPE scaling on the global layers (Gemma 3 4B and larger) is not implemented")
+    if cfg.vocab_size <= 0:
+        raise Error("gemma3: no tokenizer.ggml.tokens in the file")
+
+    _gemma3_check_tensor(gguf, "token_embd.weight", d, cfg.vocab_size)
+    _gemma3_check_tensor(gguf, "output_norm.weight", d, 0)
+    if gguf.has_tensor("output.weight"):
+        _gemma3_check_tensor(gguf, "output.weight", d, cfg.vocab_size)
+
+    var pattern = gguf.metadata.find("gemma3.attention.sliding_window_pattern")
+    var has_pattern = pattern and pattern.value().vtype == GGUFValueType.ARRAY
+    if has_pattern and len(pattern.value().int_arr) < cfg.n_layers:
+        raise Error("gemma3: sliding_window_pattern has fewer entries than block_count")
+
+    for l in range(cfg.n_layers):
+        var pfx = "blk." + String(l) + "."
+        if gguf.has_tensor(pfx + "ffn_gate_inp.weight"):
+            raise Error("gemma3: layer " + String(l) + " has expert blocks; Gemma 3 is dense")
+        _gemma3_check_tensor(gguf, pfx + "attn_norm.weight", d, 0)
+        _gemma3_check_tensor(gguf, pfx + "attn_q.weight", d, n_q * hd)
+        _gemma3_check_tensor(gguf, pfx + "attn_k.weight", d, n_kv * hd)
+        _gemma3_check_tensor(gguf, pfx + "attn_v.weight", d, n_kv * hd)
+        _gemma3_check_tensor(gguf, pfx + "attn_q_norm.weight", hd, 0)
+        _gemma3_check_tensor(gguf, pfx + "attn_k_norm.weight", hd, 0)
+        _gemma3_check_tensor(gguf, pfx + "attn_output.weight", n_q * hd, d)
+        _gemma3_check_tensor(gguf, pfx + "post_attention_norm.weight", d, 0)
+        _gemma3_check_tensor(gguf, pfx + "ffn_norm.weight", d, 0)
+        _gemma3_check_tensor(gguf, pfx + "ffn_gate.weight", d, ffn)
+        _gemma3_check_tensor(gguf, pfx + "ffn_up.weight", d, ffn)
+        _gemma3_check_tensor(gguf, pfx + "ffn_down.weight", ffn, d)
+        _gemma3_check_tensor(gguf, pfx + "post_ffw_norm.weight", d, 0)
+
+        ref lw = model.layers[l]
+        if has_pattern:
+            lw.g4_is_swa = pattern.value().int_arr[l] != 0
+        else:
+            lw.g4_is_swa = cfg.swa_period > 0 and (l + 1) % cfg.swa_period != 0
+        lw.g4_n_heads = n_q
+        lw.g4_n_kv_heads = n_kv
+        lw.g4_head_dim = hd
+        lw.g4_ffn_dim = ffn
+        lw.g4_rope_theta = cfg.rope_theta_swa if lw.g4_is_swa else cfg.rope_theta
+        lw.g4_n_rot = hd
+        lw.g4_kv_layer = l
+
+
 def gemma4_apply_layer_plan(mut model: llama_model) raises:
     """ Fill `LayerWeights.g4_*` from the GGUF so the Gemma 4 decoder has no size baked in.\n
     Keys (llama.cpp `LLM_ARCH_GEMMA4` naming): attention.sliding_window_pattern, head_count[_kv],
@@ -679,6 +766,8 @@ def llama_model_load_from_file(
         var model = llama_model(gguf^, cfg^, params.copy())
         if model.config.arch == "gemma4":
             gemma4_apply_layer_plan(model)
+        elif model.config.arch == "gemma3":
+            gemma3_apply_layer_plan(model)
         var model_ptr = unsafe_alloc[llama_model](1)
         model_ptr.unsafe_write(model^)
         return model_ptr
@@ -914,6 +1003,11 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     (as in llama.cpp). On a nonzero return nothing is decoded and the cache is unchanged.
     """
     if Int(ctx) == 0 or batch.n_tokens <= 0:
+        return -1
+    if ctx[].model[].config.arch == "gemma3":
+        # The Gemma 3 forward pass (embedding scale, Q/K and post norms, GELU gate, per-layer
+        # sliding window and RoPE base) is not implemented; the Llama path would return wrong logits.
+        print("llama_decode: the gemma3 forward pass is not implemented yet (loader and tokenizer only)")
         return -1
 
     var model = ctx[].model

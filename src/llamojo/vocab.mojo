@@ -47,6 +47,11 @@ struct llama_vocab(Movable):
     var token_to_id: Dict[String, Int32]
     var merge_ranks: Dict[String, Int]
     var special_tokens: List[String]
+    # USER_DEFINED pieces (token type 4). With `split_user_defined` they are cut out of the raw text
+    # even when special tokens are not parsed (llama.cpp; Hugging Face added tokens): Gemma 3 keeps
+    # newline/tab/space runs and HTML tags there, and stores its space runs with real spaces.
+    var user_defined_tokens: List[String]
+    var split_user_defined: Bool
     var add_bos: Bool
     var add_eos: Bool
     var add_space_prefix: Bool
@@ -70,6 +75,8 @@ struct llama_vocab(Movable):
         self.token_to_id = Dict[String, Int32]()
         self.merge_ranks = Dict[String, Int]()
         self.special_tokens = List[String]()
+        self.user_defined_tokens = List[String]()
+        self.split_user_defined = False
         self.add_bos = True
         self.add_eos = False
         self.add_space_prefix = True
@@ -105,6 +112,8 @@ struct llama_vocab(Movable):
         self.token_to_id = Dict[String, Int32]()
         self.merge_ranks = Dict[String, Int]()
         self.special_tokens = List[String]()
+        self.user_defined_tokens = List[String]()
+        self.split_user_defined = False
 
         var tok_opt = gguf.metadata.find("tokenizer.ggml.tokens")
         if tok_opt:
@@ -140,6 +149,8 @@ struct llama_vocab(Movable):
                 # 3 = CONTROL, 4 = USER_DEFINED
                 if (t_type == 3 or t_type == 4) and self.tokens[i].byte_length() > 0:
                     self.special_tokens.append(self.tokens[i])
+                if t_type == 4 and self.tokens[i].byte_length() > 0:
+                    self.user_defined_tokens.append(self.tokens[i])
 
         var arch = gguf.get_string("general.architecture", "llama")
         var default_space_prefix = True
@@ -153,6 +164,7 @@ struct llama_vocab(Movable):
             or self.model_type == "modernbert"
             or arch == "gemma"
             or arch == "gemma2"
+            or arch == "gemma3"
             or arch == "gemma4"
             or arch == "modernbert"
             or arch == "mmbert"
@@ -187,6 +199,15 @@ struct llama_vocab(Movable):
         self.bos_id = Int32(gguf.get_int("tokenizer.ggml.bos_token_id", 1))
         self.eos_id = Int32(gguf.get_int("tokenizer.ggml.eos_token_id", 2))
         self.eot_id = Int32(gguf.get_int("tokenizer.ggml.eot_token_id", -1))
+        if arch == "gemma3":
+            # Gemma 3 GGUFs name `<eos>` (1) as EOS, but instruct replies end with `<end_of_turn>`
+            # (106, the HF `eos_token_id`); llama.cpp also finds it by text. Its USER_DEFINED pieces
+            # are always split out of raw text, as Hugging Face does with its added tokens.
+            if self.eot_id == -1:
+                var eot_opt = self.token_to_id.find("<end_of_turn>")
+                if eot_opt:
+                    self.eot_id = eot_opt.value()
+            self.split_user_defined = True
         self.pad_id = Int32(gguf.get_int("tokenizer.ggml.padding_token_id", -1))
         self.unk_id = Int32(gguf.get_int("tokenizer.ggml.unknown_token_id", 0))
         self.mask_id = Int32(gguf.get_int("tokenizer.ggml.mask_token_id", -1))
@@ -283,13 +304,11 @@ struct llama_vocab(Movable):
                 bytes.append(byte_val)
                 return String(unsafe_from_utf8=Span(unsafe_ptr=bytes.unsafe_ptr(), length=1))
 
-        # Handle SentencePiece space prefix (U+2581: \xe2\x96\x81)
-        if s.byte_length() >= 3 and s.unsafe_ptr()[unsafe_offset=0] == 0xE2 and s.unsafe_ptr()[unsafe_offset=1] == 0x96 and s.unsafe_ptr()[unsafe_offset=2] == 0x81:
-            var rem_len = s.byte_length() - 3
-            if rem_len == 0:
-                return " "
-            var rem_ptr = s.unsafe_ptr().unsafe_offset(3)
-            return " " + String(unsafe_from_utf8=Span(unsafe_ptr=rem_ptr, length=rem_len))
+        # SentencePiece space marker (U+2581: \xe2\x96\x81) becomes a space wherever it is in the
+        # piece, not only in front: Gemma 3 has merged pieces such as ">▁</" (llama.cpp
+        # `llama_unescape_whitespace`, Hugging Face `Replace("▁", " ")` decoder).
+        if self.model_type != "gpt2" and "\u2581" in s:
+            return s.replace("\u2581", " ")
 
         # Decode GPT-2 byte-level BPE pieces (full 256-entry inverse byte table)
         if self.model_type == "gpt2" or self.vocab_type == VOCAB_TYPE_BPE:
@@ -403,13 +422,72 @@ def _encode_raw_span(
             tokens.append(bpe_toks[i])
 
 
+def _encode_with_pieces(
+        vocab: llama_vocab_p,
+        text: String,
+        pieces: List[String],
+        mut tokens: List[llama_token],
+    ):
+    """ Cut the longest of `pieces` out of `text` at each position, left to right, and encode the rest.\n
+    Leftmost-longest matching, as Hugging Face does with added tokens. The pieces are bucketed by
+    first byte, since a vocabulary may have thousands (Gemma 3: about 6,400).
+    """
+    var n_bytes = text.byte_length()
+    var buckets = List[List[Int]]()
+    for _ in range(256):
+        buckets.append(List[Int]())
+    for s_i in range(len(pieces)):
+        if pieces[s_i].byte_length() > 0:
+            buckets[Int(pieces[s_i].unsafe_ptr()[unsafe_offset=0])].append(s_i)
+
+    var t_ptr = text.unsafe_ptr()
+    var span_start = 0
+    var pos = 0
+    while pos < n_bytes:
+        var best_match_idx = -1
+        var best_match_len = 0
+        ref cands = buckets[Int(t_ptr[unsafe_offset=pos])]
+        for c_i in range(len(cands)):
+            var s_i = cands[c_i]
+            var sp_len = pieces[s_i].byte_length()
+            if sp_len > best_match_len and pos + sp_len <= n_bytes:
+                var sp_ptr = pieces[s_i].unsafe_ptr()
+                var match_ok = True
+                for k in range(1, sp_len):
+                    if t_ptr[unsafe_offset=pos + k] != sp_ptr[unsafe_offset=k]:
+                        match_ok = False
+                        break
+                if match_ok:
+                    best_match_idx = s_i
+                    best_match_len = sp_len
+
+        if best_match_idx != -1:
+            if pos > span_start:
+                var raw_span = String(unsafe_from_utf8=Span(unsafe_ptr=t_ptr.unsafe_offset(span_start), length=pos - span_start))
+                _encode_raw_span(vocab, raw_span, tokens)
+            var sp_id = vocab[].find_token(pieces[best_match_idx])
+            if sp_id != -1:
+                tokens.append(sp_id)
+            pos += best_match_len
+            span_start = pos
+        else:
+            pos += 1
+
+    if span_start < n_bytes:
+        var rem_span = String(unsafe_from_utf8=Span(unsafe_ptr=t_ptr.unsafe_offset(span_start), length=n_bytes - span_start))
+        _encode_raw_span(vocab, rem_span, tokens)
+
+
 def tokenize_text(
         vocab: llama_vocab_p,
         text: String,
         add_special: Bool = True,
         parse_special: Bool = False,
     ) -> List[llama_token]:
-    """ Unified tokenization router with special-token pre-splitting and BOS/EOS encoder framing."""
+    """ Unified tokenization router with special-token pre-splitting and BOS/EOS encoder framing.\n
+    With `parse_special`, every CONTROL and USER_DEFINED piece is matched in `text`; without it,
+    only USER_DEFINED pieces are, and only for vocabularies with `split_user_defined` (Gemma 3).
+    """
     var tokens = List[llama_token]()
     if Int(vocab) == 0:
         return tokens^
@@ -417,55 +495,13 @@ def tokenize_text(
     if add_special and vocab[].add_bos and vocab[].bos_id >= 0:
         tokens.append(vocab[].bos_id)
 
-    var n_bytes = text.byte_length()
-    if n_bytes > 0:
-        if not parse_special or len(vocab[].special_tokens) == 0:
-            _encode_raw_span(vocab, text, tokens)
+    if text.byte_length() > 0:
+        if parse_special and len(vocab[].special_tokens) > 0:
+            _encode_with_pieces(vocab, text, vocab[].special_tokens, tokens)
+        elif vocab[].split_user_defined and len(vocab[].user_defined_tokens) > 0:
+            _encode_with_pieces(vocab, text, vocab[].user_defined_tokens, tokens)
         else:
-            var t_ptr = text.unsafe_ptr()
-            var span_start = 0
-            var pos = 0
-
-            while pos < n_bytes:
-                var best_match_idx = -1
-                var best_match_len = 0
-
-                for s_i in range(len(vocab[].special_tokens)):
-                    var sp_str = vocab[].special_tokens[s_i]
-                    var sp_len = sp_str.byte_length()
-                    if sp_len > best_match_len and pos + sp_len <= n_bytes:
-                        var sp_ptr = sp_str.unsafe_ptr()
-                        var match_ok = True
-                        for k in range(sp_len):
-                            if t_ptr[unsafe_offset=pos + k] != sp_ptr[unsafe_offset=k]:
-                                match_ok = False
-                                break
-                        if match_ok:
-                            best_match_idx = s_i
-                            best_match_len = sp_len
-
-                if best_match_idx != -1:
-                    if pos > span_start:
-                        var sub_len = pos - span_start
-                        var sub_ptr = t_ptr.unsafe_offset(span_start)
-                        var raw_span = String(unsafe_from_utf8=Span(unsafe_ptr=sub_ptr, length=sub_len))
-                        _encode_raw_span(vocab, raw_span, tokens)
-
-                    var sp_piece = vocab[].special_tokens[best_match_idx]
-                    var sp_id = vocab[].find_token(sp_piece)
-                    if sp_id != -1:
-                        tokens.append(sp_id)
-
-                    pos += best_match_len
-                    span_start = pos
-                else:
-                    pos += 1
-
-            if span_start < n_bytes:
-                var rem_len = n_bytes - span_start
-                var rem_ptr = t_ptr.unsafe_offset(span_start)
-                var rem_span = String(unsafe_from_utf8=Span(unsafe_ptr=rem_ptr, length=rem_len))
-                _encode_raw_span(vocab, rem_span, tokens)
+            _encode_raw_span(vocab, text, tokens)
 
     if add_special and vocab[].add_eos and vocab[].eos_id >= 0:
         tokens.append(vocab[].eos_id)

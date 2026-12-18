@@ -21,6 +21,7 @@ TESTS=(
     "tests/test_context_decode.mojo"
     "tests/test_context_views.mojo"
     "tests/test_vocab_sampler.mojo"
+    "tests/test_gemma3.mojo"
     "tests/test_lora.mojo"
     "tests/test_grammar.mojo"
     "tests/test_moe.mojo"

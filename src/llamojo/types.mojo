@@ -343,7 +343,7 @@ struct llama_token_data_array(ImplicitlyCopyable, Copyable, Movable):
 @fieldwise_init
 struct ModelConfig(ImplicitlyCopyable, Copyable, Movable):
     """ Runtime model configuration populated from GGUF metadata."""
-    var arch: String             # e.g. "llama", "qwen2", "gemma2", "gemma4", "mamba"
+    var arch: String             # e.g. "llama", "qwen2", "gemma2", "gemma3", "gemma4", "mamba"
     var name: String             # general.name
     var hidden_dim: Int          # {arch}.embedding_length
     var intermediate_dim: Int    # {arch}.feed_forward_length
@@ -377,6 +377,11 @@ struct ModelConfig(ImplicitlyCopyable, Copyable, Movable):
     var head_dim_swa: Int        # SWA head dim (e.g. 256)
     var rope_theta_swa: Float32  # SWA rope frequency base (e.g. 10000.0)
     var is_tied_embeddings: Bool # Whether output.weight is tied to token_embd.weight
+
+    # Gemma 3 (also read by the per-layer plan in `gemma3_apply_layer_plan`)
+    var query_scale: Float32     # Attention score scale; 0 means 1/sqrt(head_dim)
+    var embd_scale: Float32      # Token embeddings are multiplied by this (sqrt(hidden_dim) for Gemma)
+    var swa_period: Int          # Every `swa_period`-th layer is global, the others slide (0: none)
 
     def __init__(out self):
         """ Initialize `ModelConfig` with default Llama-compatible hyperparameters."""
@@ -412,3 +417,6 @@ struct ModelConfig(ImplicitlyCopyable, Copyable, Movable):
         self.head_dim_swa = 0
         self.rope_theta_swa = 10000.0
         self.is_tied_embeddings = False
+        self.query_scale = 0.0
+        self.embd_scale = 1.0
+        self.swa_period = 0

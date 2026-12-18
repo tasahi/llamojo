@@ -10,7 +10,7 @@ Synthesizes and upgrades `MojoLlama/src/mojollama/mojo_engine/gguf_scanner.mojo`
 
 from std.collections import List, Dict
 from std.ffi import external_call
-from std.math import log
+from std.math import log, sqrt
 from std.memory import Pointer, bitcast, unsafe_memcpy, unsafe_memset_zero
 from std.memory.alloc import unsafe_alloc
 
@@ -433,6 +433,24 @@ struct GGUFContext(Movable):
                         max_ff = cur_v
                 if max_ff > 0:
                     cfg.intermediate_dim = max_ff
+
+        # Gemma 3 (llama.cpp `LLM_ARCH_GEMMA3`): with a sliding window, every 6th layer is global
+        # (RoPE base `rope.freq_base`) and the others slide (base 10,000, no RoPE scaling).
+        if arch == "gemma3":
+            cfg.head_dim_swa = cfg.head_dim
+            cfg.rope_theta_swa = self.get_float("gemma3.rope.freq_base_swa", 10000.0)
+            cfg.logit_softcap = self.get_float("gemma3.final_logit_softcapping", 0.0)
+            cfg.swa_period = 6 if cfg.sliding_window > 0 else 0
+            var period_opt = self.metadata.find("gemma3.attention.sliding_window_pattern")
+            if period_opt and period_opt.value().vtype != GGUFValueType.ARRAY:
+                cfg.swa_period = self.get_int("gemma3.attention.sliding_window_pattern", cfg.swa_period)
+            # Hugging Face `query_pre_attn_scalar`: head_dim, except 27B (62 layers) which uses
+            # hidden_dim / n_heads; GGUF does not store it (llama.cpp derives it the same way).
+            if cfg.n_layers == 62 and cfg.n_heads > 0:
+                cfg.query_scale = Float32(1.0) / sqrt(Float32(cfg.hidden_dim // cfg.n_heads))
+            elif cfg.head_dim > 0:
+                cfg.query_scale = Float32(1.0) / sqrt(Float32(cfg.head_dim))
+            cfg.embd_scale = sqrt(Float32(cfg.hidden_dim))
 
         cfg.is_tied_embeddings = not self.has_tensor("output.weight")
 
