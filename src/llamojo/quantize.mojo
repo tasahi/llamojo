@@ -1,15 +1,16 @@
 """ Quantization Pipeline & GGUF Model Converter for llamojo.\n
 Integrates:
-- MojoLlama/mojo_quantize.mojo block quantization algorithms (Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, MXFP4)
+- ggml's reference block quantizers (Q4_0, Q5_0, Q8_0, Q4_K, Q6_K)
 - llama.h ABI:
   - llama_model_quantize
   - llama_model_quantize_default_params
-- High-efficiency multi-threaded block quantization via std.algorithm.parallelize
+- Rows quantized in parallel
 - Pure Mojo zero-dependency GGUF v3 stream writer
 """
 
 from max.algorithm import parallelize
 from std.collections import List
+from std.math import sqrt
 from std.memory import Pointer, bitcast
 from std.memory.alloc import unsafe_alloc
 
@@ -42,320 +43,271 @@ def encode_f16(f: Float32) -> UInt16:
     """ Encode a Float32 value into IEEE 754 binary16 bits, rounding to nearest (ties to even)."""
     return bitcast[DType.uint16](f.cast[DType.float16]())
 
-# ─── Parallel Block Quantizers ────────────────────────────────────────────────
+# ─── Block Quantizers ─────────────────────────────────────────────────────────
+#
+# Ports of ggml's `quantize_row_*_ref` (ggml-quants.c). Q4_0, Q5_0, Q4_K and Q6_K decode to exactly the same
+# values; the bytes differ only where a scale is too small for F16 and becomes 0, which makes the stored values
+# irrelevant (0 here). Each function handles one row on the calling thread; `llama_model_quantize` spreads the
+# rows over the cores. A last block that is not full is completed with zeros.
 
-def quantize_q4_0_row(
-        src: Pointer[Float32, MutUntrackedOrigin],
-        dst: Pointer[UInt8, MutUntrackedOrigin],
+comptime _F32Ptr = Pointer[Float32, MutUntrackedOrigin]
+comptime _U8Ptr = Pointer[UInt8, MutUntrackedOrigin]
+comptime _GROUP_MAX_EPS = Float32(1e-15)
+
+@always_inline
+def _nearest_int(v: Float32) -> Int:
+    """ Nearest integer, ties to even. ggml adds 1.5 * 2^23 instead; the compiler would fuse that addition with the
+    caller's multiplication, and ties (common in `_fit_scale_min`) would go the other way."""
+    return Int(round(v))
+
+@always_inline
+def _store_f16(dst: _U8Ptr, v: Float32) -> Float32:
+    """ Store `v` as F16 and return the value that a reader will see."""
+    var h = encode_f16(v)
+    dst[unsafe_offset=0] = UInt8(h & 0xFF)
+    dst[unsafe_offset=1] = UInt8(h >> 8)
+    return f16_to_f32(h)
+
+def _quantize_blocks[block: def(_F32Ptr, _U8Ptr) thin -> None, size: Int, n_bytes: Int](
+        src: _F32Ptr,
+        dst: _U8Ptr,
         n_elements: Int,
     ):
-    """ Quantize Float32 vector to Q4_0 blocks (18 bytes per 32 elements)."""
-    var nb = (n_elements + 31) // 32
+    """ Apply `block` to each group of `size` values."""
+    var full = n_elements // size
+    for b in range(full):
+        block(src.unsafe_offset(b * size), dst.unsafe_offset(b * n_bytes))
+    var rest = n_elements - full * size
+    if rest > 0:
+        var tmp = unsafe_alloc[Float32](size)
+        for i in range(size):
+            tmp[unsafe_offset=i] = src[unsafe_offset=full * size + i] if i < rest else 0
+        block(tmp, dst.unsafe_offset(full * n_bytes))
+        tmp.unsafe_free()
 
-    def worker(b: Int) {imm}:
-        var bo = b * 18
-        var vo = b * 32
-        var amax = Float32(0.0)
-        for j in range(32):
-            if vo + j >= n_elements:
-                break
-            var v = src[unsafe_offset=vo + j]
-            if v < Float32(0.0):
-                v = -v
-            if v > amax:
-                amax = v
-        if amax == Float32(0.0):
-            amax = Float32(1.0)
+@always_inline
+def _largest(x: _F32Ptr, n: Int) -> Float32:
+    """ The value with the largest magnitude, with its sign."""
+    var top: Float32 = 0
+    for i in range(n):
+        if abs(x[unsafe_offset=i]) > abs(top):
+            top = x[unsafe_offset=i]
+    return top
 
-        var d = amax / Float32(7.0)
-        var id = Float32(7.0) / amax
-        var su = encode_f16(d)
-        dst[unsafe_offset=bo] = UInt8(su & 0xFF)
-        dst[unsafe_offset=bo + 1] = UInt8((su >> 8) & 0xFF)
+def _q4_0_block(x: _F32Ptr, y: _U8Ptr):
+    var d = _largest(x, 32) / -8
+    var id = 1 / d if d != 0 else Float32(0)
+    _ = _store_f16(y, d)
+    for j in range(16):
+        var a = min(15, Int(x[unsafe_offset=j] * id + 8.5))
+        var b = min(15, Int(x[unsafe_offset=16 + j] * id + 8.5))
+        y[unsafe_offset=2 + j] = UInt8(a | b << 4)
 
-        for j in range(32):
-            if vo + j >= n_elements:
-                break
-            var q = Int32(src[unsafe_offset=vo + j] * id)
-            if q > 7:
-                q = 7
-            if q < -8:
-                q = -8
-            if q < 0:
-                q += 16
-            var bi = bo + 2 + j // 2
-            if j % 2 == 0:
-                dst[unsafe_offset=bi] = UInt8(q & 0x0F) | (dst[unsafe_offset=bi] & 0xF0)
-            else:
-                dst[unsafe_offset=bi] = UInt8((q & 0x0F) << 4) | (dst[unsafe_offset=bi] & 0x0F)
+def _q5_0_block(x: _F32Ptr, y: _U8Ptr):
+    var d = _largest(x, 32) / -16
+    var id = 1 / d if d != 0 else Float32(0)
+    _ = _store_f16(y, d)
+    var qh = 0  # the fifth bit of each value
+    for j in range(16):
+        var a = min(31, Int(x[unsafe_offset=j] * id + 16.5))
+        var b = min(31, Int(x[unsafe_offset=16 + j] * id + 16.5))
+        y[unsafe_offset=6 + j] = UInt8((a & 15) | (b & 15) << 4)
+        qh |= (a >> 4) << j | (b >> 4) << (j + 16)
+    for i in range(4):
+        y[unsafe_offset=2 + i] = UInt8((qh >> (8 * i)) & 0xFF)
 
-    parallelize(worker, nb, nb)
+def _q8_0_block(x: _F32Ptr, y: _U8Ptr):
+    var amax = abs(_largest(x, 32))
+    if amax == 0:
+        amax = 1
+    _ = _store_f16(y, amax / 127)
+    var id = Float32(127) / amax
+    for j in range(32):
+        # Round to nearest: a plain cast truncates and doubles the worst error
+        var v = x[unsafe_offset=j] * id
+        var q = max(-128, min(127, Int(v + 0.5 if v >= 0 else v - 0.5)))
+        y[unsafe_offset=2 + j] = UInt8(q & 0xFF)
 
-def quantize_q5_0_row(
-        src: Pointer[Float32, MutUntrackedOrigin],
-        dst: Pointer[UInt8, MutUntrackedOrigin],
-        n_elements: Int,
-    ):
-    """ Quantize Float32 vector to Q5_0 blocks (22 bytes per 32 elements)."""
-    var nb = (n_elements + 31) // 32
+def _fit_scale_min(x: _F32Ptr, mut min_out: Float32) -> Float32:
+    """ Scale and offset for 32 values at 4 bits that minimize the weighted squared error
+    (`make_qkx2_quants`). Values decode as `scale * q - min_out`."""
+    comptime n = 32
+    comptime nmax = 15
+    var w = Array[Float32, n](fill=0)
+    var sum_x2: Float32 = 0
+    for i in range(n):
+        sum_x2 += x[unsafe_offset=i] * x[unsafe_offset=i]
+    var av_x = sqrt(sum_x2 / n)
+    var low = x[unsafe_offset=0]
+    var high = low
+    var sum_w: Float32 = 0
+    var sum_x: Float32 = 0
+    for i in range(n):
+        var v = x[unsafe_offset=i]
+        low = min(low, v)
+        high = max(high, v)
+        w[i] = av_x + abs(v)
+        sum_w += w[i]
+        sum_x += w[i] * v
+    low = min(low, 0)
+    if high == low:
+        min_out = -low
+        return 0
+    var range_ = high - low
+    var iscale = nmax / range_
+    var scale = 1 / iscale
+    var best_min = low
+    var best_error: Float32 = 0
+    for i in range(n):
+        var l = max(0, min(nmax, _nearest_int(iscale * (x[unsafe_offset=i] - low))))
+        var diff = scale * Float32(l) + low - x[unsafe_offset=i]
+        best_error += w[i] * (diff * diff)
+    # ggml measures every candidate from the best offset so far, not from the smallest value
+    for step in range(21):
+        iscale = (Float32(-1.0) + Float32(0.1) * Float32(step) + nmax) / (high - best_min)
+        var ls = Array[Float32, n](fill=0)
+        var sum_l: Float32 = 0
+        var sum_l2: Float32 = 0
+        var sum_xl: Float32 = 0
+        for i in range(n):
+            var l = Float32(max(0, min(nmax, _nearest_int(iscale * (x[unsafe_offset=i] - best_min)))))
+            ls[i] = l
+            sum_l += w[i] * l
+            sum_l2 += w[i] * l * l
+            sum_xl += w[i] * l * x[unsafe_offset=i]
+        var det = sum_w * sum_l2 - sum_l * sum_l
+        if det > 0:
+            var this_scale = (sum_w * sum_xl - sum_x * sum_l) / det
+            var this_min = (sum_l2 * sum_x - sum_l * sum_xl) / det
+            if this_min > 0:
+                this_min = 0
+                this_scale = sum_xl / sum_l2
+            var error: Float32 = 0
+            for i in range(n):
+                var diff = this_scale * ls[i] + this_min - x[unsafe_offset=i]
+                error += w[i] * (diff * diff)
+            if error < best_error:
+                best_error = error
+                scale = this_scale
+                best_min = this_min
+    min_out = -best_min
+    return scale
 
-    def worker(b: Int) {imm}:
-        var bo = b * 22
-        var vo = b * 32
-        var amax = Float32(0.0)
-        for j in range(32):
-            if vo + j >= n_elements:
-                break
-            var v = src[unsafe_offset=vo + j]
-            if v < Float32(0.0):
-                v = -v
-            if v > amax:
-                amax = v
-        if amax == Float32(0.0):
-            amax = Float32(1.0)
+def _q4_k_block(x: _F32Ptr, y: _U8Ptr):
+    """ 144 bytes: F16 scale, F16 offset scale, 12 bytes with eight 6-bit scales and offsets, 128 bytes of values."""
+    var scales = Array[Float32, 8](fill=0)
+    var mins = Array[Float32, 8](fill=0)
+    var max_scale: Float32 = 0
+    var max_min: Float32 = 0
+    for j in range(8):
+        var m: Float32 = 0
+        scales[j] = _fit_scale_min(x.unsafe_offset(32 * j), m)
+        mins[j] = m
+        max_scale = max(max_scale, scales[j])
+        max_min = max(max_min, m)
+    var inv_scale = 63 / max_scale if max_scale > 0 else Float32(0)
+    var inv_min = 63 / max_min if max_min > 0 else Float32(0)
+    var d = _store_f16(y, max_scale / 63)
+    var dmin = _store_f16(y.unsafe_offset(2), max_min / 63)
+    var packed = Array[Int, 12](fill=0)
+    for j in range(8):
+        var ls = min(63, _nearest_int(inv_scale * scales[j]))
+        var lm = min(63, _nearest_int(inv_min * mins[j]))
+        if j < 4:
+            packed[j] = ls
+            packed[j + 4] = lm
+        else:
+            packed[j + 4] = (ls & 15) | (lm & 15) << 4
+            packed[j - 4] |= (ls >> 4) << 6
+            packed[j] |= (lm >> 4) << 6
+        var step = d * Float32(ls)
+        var offset = dmin * Float32(lm)
+        for i in range(32):
+            var q = 0
+            if step != 0:
+                q = max(0, min(15, _nearest_int((x[unsafe_offset=32 * j + i] + offset) / step)))
+            # Sub-blocks 0 and 1 share 32 bytes: low half, high half
+            var at = 16 + (j // 2) * 32 + i
+            y[unsafe_offset=at] = UInt8(q) if j % 2 == 0 else y[unsafe_offset=at] | UInt8(q << 4)
+    for i in range(12):
+        y[unsafe_offset=4 + i] = UInt8(packed[i])
 
-        var d = amax / Float32(15.0)
-        var id = Float32(15.0) / amax
-        var su = encode_f16(d)
-        dst[unsafe_offset=bo] = UInt8(su & 0xFF)
-        dst[unsafe_offset=bo + 1] = UInt8((su >> 8) & 0xFF)
-        var qh = UInt32(0)
+def _fit_scale(x: _F32Ptr) -> Float32:
+    """ Scale for 16 values at 6 bits that minimizes the squared error weighted by x^2 (`make_qx_quants`)."""
+    var top = _largest(x, 16)
+    if abs(top) < _GROUP_MAX_EPS:
+        return 0
+    var scale: Float32 = 0
+    var best: Float32 = 0
+    for k in range(19):
+        var shift = 0 if k == 0 else (k - 10 if k < 10 else k - 9)  # 0 first, then -9..-1, 1..9
+        var iscale = -(32 + Float32(0.1) * Float32(shift)) / top
+        var sumlx: Float32 = 0
+        var suml2: Float32 = 0
+        for i in range(16):
+            var v = x[unsafe_offset=i]
+            var l = Float32(max(-32, min(31, _nearest_int(iscale * v))))
+            var w = v * v
+            sumlx += w * v * l
+            suml2 += w * l * l
+        if k == 0:
+            scale = sumlx / suml2 if suml2 != 0 else Float32(0)
+            best = scale * sumlx
+        elif suml2 > 0 and sumlx * sumlx > best * suml2:
+            scale = sumlx / suml2
+            best = scale * sumlx
+    return scale
 
-        for j in range(32):
-            if vo + j >= n_elements:
-                break
-            var q = Int32(src[unsafe_offset=vo + j] * id)
-            if q > 15:
-                q = 15
-            if q < -16:
-                q = -16
-            var qu = q + 16
-            var low = qu & 0x0F
-            var high = (UInt32(qu >> 4) & 1) << UInt32(j)
-            qh = qh | high
-            if j < 16:
-                var bi = bo + 6 + j
-                dst[unsafe_offset=bi] = UInt8(low) | (dst[unsafe_offset=bi] & 0xF0)
-            else:
-                var bi = bo + 6 + (j - 16)
-                dst[unsafe_offset=bi] = UInt8(low << 4) | (dst[unsafe_offset=bi] & 0x0F)
+def _q6_k_block(x: _F32Ptr, y: _U8Ptr):
+    """ 210 bytes: 128 bytes of low 4 bits, 64 of high 2 bits, sixteen 8-bit scales, F16 scale."""
+    var scales = Array[Float32, 16](fill=0)
+    var top: Float32 = 0
+    for j in range(16):
+        scales[j] = _fit_scale(x.unsafe_offset(16 * j))
+        if abs(scales[j]) > abs(top):
+            top = scales[j]
+    for i in range(210):
+        y[unsafe_offset=i] = 0
+    if abs(top) < _GROUP_MAX_EPS:
+        return
+    var iscale = -128 / top
+    var d = _store_f16(y.unsafe_offset(208), 1 / iscale)
+    for j in range(16):
+        var s = min(127, _nearest_int(iscale * scales[j]))
+        y[unsafe_offset=192 + j] = UInt8(s & 0xFF)
+        var step = d * Float32(s)
+        for i in range(16):
+            var q = 0
+            if step != 0:
+                q = max(-32, min(31, _nearest_int(x[unsafe_offset=16 * j + i] / step))) + 32
+            # Each half has 128 values in four groups of 32: groups 0 and 2 share bytes, and so do 1 and 3
+            var v = 16 * j + i
+            var half = v // 128
+            var group = v % 128 // 32
+            var col = v % 32
+            var lo = half * 64 + (group % 2) * 32 + col
+            y[unsafe_offset=lo] |= UInt8((q & 15) << (4 * (group // 2)))
+            y[unsafe_offset=128 + half * 32 + col] |= UInt8((q >> 4) << (2 * group))
 
-        for i in range(4):
-            dst[unsafe_offset=bo + 2 + i] = UInt8((qh >> UInt32(i * 8)) & 0xFF)
+def quantize_q4_0_row(src: _F32Ptr, dst: _U8Ptr, n_elements: Int):
+    """ Quantize a row to Q4_0 blocks (18 bytes per 32 elements)."""
+    _quantize_blocks[_q4_0_block, 32, 18](src, dst, n_elements)
 
-    parallelize(worker, nb, nb)
+def quantize_q5_0_row(src: _F32Ptr, dst: _U8Ptr, n_elements: Int):
+    """ Quantize a row to Q5_0 blocks (22 bytes per 32 elements)."""
+    _quantize_blocks[_q5_0_block, 32, 22](src, dst, n_elements)
 
-def quantize_q8_0_row(
-        src: Pointer[Float32, MutUntrackedOrigin],
-        dst: Pointer[UInt8, MutUntrackedOrigin],
-        n_elements: Int,
-    ):
-    """ Quantize Float32 vector to Q8_0 blocks (34 bytes per 32 elements)."""
-    var nb = (n_elements + 31) // 32
+def quantize_q8_0_row(src: _F32Ptr, dst: _U8Ptr, n_elements: Int):
+    """ Quantize a row to Q8_0 blocks (34 bytes per 32 elements)."""
+    _quantize_blocks[_q8_0_block, 32, 34](src, dst, n_elements)
 
-    def worker(b: Int) {imm}:
-        var bo = b * 34
-        var vo = b * 32
-        var amax = Float32(0.0)
-        for j in range(32):
-            if vo + j >= n_elements:
-                break
-            var v = src[unsafe_offset=vo + j]
-            if v < Float32(0.0):
-                v = -v
-            if v > amax:
-                amax = v
-        if amax == Float32(0.0):
-            amax = Float32(1.0)
+def quantize_q4_k_row(src: _F32Ptr, dst: _U8Ptr, n_elements: Int):
+    """ Quantize a row to Q4_K super-blocks (144 bytes per 256 elements)."""
+    _quantize_blocks[_q4_k_block, 256, 144](src, dst, n_elements)
 
-        var d = amax / Float32(127.0)
-        var id = Float32(127.0) / amax
-        var su = encode_f16(d)
-        dst[unsafe_offset=bo] = UInt8(su & 0xFF)
-        dst[unsafe_offset=bo + 1] = UInt8((su >> 8) & 0xFF)
-
-        for j in range(32):
-            if vo + j >= n_elements:
-                break
-            # Round to nearest: a plain cast truncates and doubles the worst error
-            var v = src[unsafe_offset=vo + j] * id
-            var q = Int32(v + 0.5 if v >= 0 else v - 0.5)
-            if q > 127:
-                q = 127
-            if q < -128:
-                q = -128
-            if q < 0:
-                q += 256
-            dst[unsafe_offset=bo + 2 + j] = UInt8(q & 0xFF)
-
-    parallelize(worker, nb, nb)
-
-
-def quantize_q4_k_row(
-        src: Pointer[Float32, MutUntrackedOrigin],
-        dst: Pointer[UInt8, MutUntrackedOrigin],
-        n_elements: Int,
-    ):
-    """ Quantize Float32 vector to Q4_K super-blocks (144 bytes per 256 elements)."""
-    var nb = (n_elements + 255) // 256
-
-    def worker(b: Int) {imm}:
-        var bo = b * 144
-        var vo = b * 256
-        var sub_max = List[Float32]()
-        var sub_min = List[Float32]()
-        for _ in range(8):
-            sub_max.append(Float32(0.0))
-            sub_min.append(Float32(0.0))
-
-        for sb in range(8):
-            var smax = Float32(0.0)
-            var smin = Float32(0.0)
-            for j in range(32):
-                if vo + sb * 32 + j >= n_elements:
-                    break
-                var v = src[unsafe_offset=vo + sb * 32 + j]
-                if v > smax:
-                    smax = v
-                if v < smin:
-                    smin = v
-            sub_max[sb] = smax
-            sub_min[sb] = smin
-
-        var sup_max = Float32(0.0)
-        for sb in range(8):
-            var r = sub_max[sb] - sub_min[sb]
-            if r > sup_max:
-                sup_max = r
-        if sup_max == Float32(0.0):
-            sup_max = Float32(1.0)
-
-        var d = sup_max / Float32(252.0)
-        var dmin = -sup_max / Float32(252.0)
-        var su_d = encode_f16(d)
-        var su_dm = encode_f16(dmin)
-        dst[unsafe_offset=bo] = UInt8(su_d & 0xFF)
-        dst[unsafe_offset=bo + 1] = UInt8((su_d >> 8) & 0xFF)
-        dst[unsafe_offset=bo + 2] = UInt8(su_dm & 0xFF)
-        dst[unsafe_offset=bo + 3] = UInt8((su_dm >> 8) & 0xFF)
-
-        var scales = List[UInt8]()
-        var mins = List[UInt8]()
-        for _ in range(8):
-            scales.append(UInt8(0))
-            mins.append(UInt8(0))
-
-        for sb in range(8):
-            var sc = Int32(sub_max[sb] / d)
-            if sc > 63:
-                sc = 63
-            if sc < 0:
-                sc = 0
-            var mn = Int32((-sub_min[sb]) / dmin)
-            if mn > 63:
-                mn = 63
-            if mn < 0:
-                mn = 0
-            scales[sb] = UInt8(sc & 0x3F)
-            mins[sb] = UInt8(mn & 0x3F)
-
-        for sb in range(4):
-            dst[unsafe_offset=bo + 132 + sb] = UInt8(Int(scales[sb]) | (Int(scales[sb + 4]) << 4))
-            dst[unsafe_offset=bo + 136 + sb] = UInt8(Int(mins[sb]) | (Int(mins[sb + 4]) << 4))
-
-        for sb in range(8):
-            var sc_f32 = Float32(Int(scales[sb]))
-            var mn_f32 = Float32(Int(mins[sb]))
-            for j in range(32):
-                if vo + sb * 32 + j >= n_elements:
-                    break
-                var v = src[unsafe_offset=vo + sb * 32 + j]
-                var qv = Int32(v / d - sc_f32 + mn_f32 * Float32(6.0))
-                if qv > 7:
-                    qv = 7
-                if qv < -8:
-                    qv = -8
-                if qv < 0:
-                    qv += 16
-                var bi = bo + 4 + sb * 16 + j // 2
-                if j % 2 == 0:
-                    dst[unsafe_offset=bi] = UInt8(qv & 0x0F) | (dst[unsafe_offset=bi] & 0xF0)
-                else:
-                    dst[unsafe_offset=bi] = UInt8((qv & 0x0F) << 4) | (dst[unsafe_offset=bi] & 0x0F)
-
-    parallelize(worker, nb, nb)
-
-
-def quantize_q6_k_row(
-        src: Pointer[Float32, MutUntrackedOrigin],
-        dst: Pointer[UInt8, MutUntrackedOrigin],
-        n_elements: Int,
-    ):
-    """ Quantize Float32 vector to Q6_K super-blocks (210 bytes per 256 elements)."""
-    var nb = (n_elements + 255) // 256
-
-    def worker(b: Int) {imm}:
-        var bo = b * 210
-        var vo = b * 256
-        var amax = Float32(0.0)
-        for j in range(256):
-            if vo + j >= n_elements:
-                break
-            var v = src[unsafe_offset=vo + j]
-            if v < Float32(0.0):
-                v = -v
-            if v > amax:
-                amax = v
-        if amax == Float32(0.0):
-            amax = Float32(1.0)
-
-        var d = amax / Float32(31.0)
-        var inv_d = Float32(1.0) / d
-        var su = encode_f16(d)
-        dst[unsafe_offset=bo + 208] = UInt8(su & 0xFF)
-        dst[unsafe_offset=bo + 209] = UInt8((su >> 8) & 0xFF)
-
-        for sg in range(16):
-            var sg_max = Float32(0.0)
-            for j in range(16):
-                if vo + sg * 16 + j >= n_elements:
-                    break
-                var v = src[unsafe_offset=vo + sg * 16 + j]
-                if v < Float32(0.0):
-                    v = -v
-                if v > sg_max:
-                    sg_max = v
-            var sc = Int32(sg_max * inv_d)
-            if sc > 63:
-                sc = 63
-            dst[unsafe_offset=bo + 192 + sg] = UInt8(sc & 0x3F)
-
-        for j in range(256):
-            if vo + j >= n_elements:
-                break
-            var v = src[unsafe_offset=vo + j]
-            var qv = Int32(v * inv_d)
-            if qv > 31:
-                qv = 31
-            if qv < -32:
-                qv = -32
-            if qv < 0:
-                qv += 64
-            var lo = qv & 0x0F
-            var hi = (qv >> 4) & 3
-            var li = bo + j // 2
-            if j % 2 == 0:
-                dst[unsafe_offset=li] = UInt8(lo & 0x0F) | (dst[unsafe_offset=li] & 0xF0)
-            else:
-                dst[unsafe_offset=li] = UInt8((lo & 0x0F) << 4) | (dst[unsafe_offset=li] & 0x0F)
-
-            var hi_idx = j // 4
-            var hi_shift = Int32((j % 4) * 2)
-            dst[unsafe_offset=bo + 128 + hi_idx] = UInt8(
-                Int(dst[unsafe_offset=bo + 128 + hi_idx]) | Int(hi << hi_shift)
-            )
-
-    parallelize(worker, nb, nb)
+def quantize_q6_k_row(src: _F32Ptr, dst: _U8Ptr, n_elements: Int):
+    """ Quantize a row to Q6_K super-blocks (210 bytes per 256 elements)."""
+    _quantize_blocks[_q6_k_block, 256, 210](src, dst, n_elements)
 
 # ─── GGUF Metadata & Tensor Serialization Helpers ──────────────────────────
 
@@ -469,6 +421,10 @@ def llama_model_quantize(
     try:
         var gguf = gguf_load_from_file(fname_inp)
         var target_qt = params.ftype
+        if target_qt not in (
+            GGMLType.F32, GGMLType.F16, GGMLType.Q8_0, GGMLType.Q6_K, GGMLType.Q5_0, GGMLType.Q4_K, GGMLType.Q4_0
+        ):
+            raise Error("no quantizer for type " + String(target_qt))
         print("Quantizing", fname_inp, "->", fname_out, "[target ftype =", target_qt, "]")
 
         # 1. Prepare Metadata Dictionary
@@ -545,14 +501,14 @@ def llama_model_quantize(
                         out_type = GGMLType.F32
                     else:
                         out_type = params.token_embedding_type
-                elif (target_qt == GGMLType.Q4_K or target_qt == GGMLType.Q5_K or target_qt == GGMLType.Q6_K) and (row_cols % 256 != 0):
+                elif (target_qt == GGMLType.Q4_K or target_qt == GGMLType.Q6_K) and (row_cols % 256 != 0):
                     out_type = GGMLType.Q5_0 if (row_cols % 32 == 0) else GGMLType.F32
                 elif (target_qt == GGMLType.Q4_0 or target_qt == GGMLType.Q5_0 or target_qt == GGMLType.Q8_0) and (row_cols % 32 != 0):
                     out_type = GGMLType.F32
                 else:
                     out_type = target_qt
 
-            var bpr: Int = 0
+            var bpr: Int
             if out_type == GGMLType.Q4_0:
                 bpr = ((row_cols + 31) // 32) * 18
             elif out_type == GGMLType.Q5_0:
@@ -640,7 +596,7 @@ def llama_model_quantize(
                 var n_rows = n_elements // row_cols if row_cols > 0 else 1
                 var bpr = q_bytes // n_rows if n_rows > 0 else q_bytes
 
-                for r in range(n_rows):
+                def quantize_one_row(r: Int) {imm}:
                     var row_src = f32_buf.unsafe_offset(r * row_cols)
                     var row_dst = q_buf.unsafe_offset(r * bpr)
                     if out_type == GGMLType.Q4_0:
@@ -661,6 +617,8 @@ def llama_model_quantize(
                         var p_f32 = row_dst.unsafe_bitcast[Float32]()
                         for e in range(row_cols):
                             p_f32[unsafe_offset=e] = row_src[unsafe_offset=e]
+
+                parallelize(quantize_one_row, n_rows)
 
                 # Write tensor binary payload
                 f.write(String(unsafe_from_utf8=Span(unsafe_ptr=q_buf, length=q_bytes)))

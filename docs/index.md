@@ -10,6 +10,7 @@ entries:
   - gap_analysis_llama2_c.md
   - llama_cpp_pure_mojo_study.md
   - ggml_relationship.md
+  - quantization.md
   - dual_library_architecture.md
   - gojo_llamojo_consistency_analysis.md
   - ggojo_integration_gaps.md
@@ -58,6 +59,7 @@ Core system design, memory management, GGUF parsing, transformer forward passes,
 | [**Gap Analysis vs. llama2.c / llama2.mojo**](./gap_analysis_llama2_c.md) | `architecture-decision` | Completed | Detailed comparison highlighting memory layout, zero-copy tensor slicing, and quantization advantages over basic ports. |
 | [**libllama / llama.cpp Architectural Study**](./llama_cpp_pure_mojo_study.md) | `concept` | Completed | In-depth analysis of upstream `llama.cpp` mechanisms and the feasibility of pure-Mojo kernel re-implementations. |
 | [**GGML Relationship & Emulation Study**](./ggml_relationship.md) | `concept` | Completed | Deep dive clarifying why `llamojo` runs pure Mojo without linking or depending on external C++ GGML binaries. |
+| [**GGUF Quantizer**](./quantization.md) | `reference` | Completed | Formats `llama_model_quantize` writes, what happens to each tensor, and the checks against ggml's reference code. Lists the older files that must be made again. |
 
 ---
 

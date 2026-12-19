@@ -6,7 +6,10 @@ from std.memory.alloc import unsafe_alloc
 from llamojo import gguf_load_from_file, llama_model_quantize, llama_model_quantize_default_params
 from llamojo.backend.isa import bf16_to_f32, f16_to_f32
 from llamojo.gguf import _append_string, _append_u32, _append_u64
-from llamojo.quantize import encode_f16, quantize_q8_0_row
+from llamojo.backend.kernels_quant import dequantize_row
+from llamojo.quantize import (
+    encode_f16, quantize_q4_0_row, quantize_q4_k_row, quantize_q5_0_row, quantize_q6_k_row, quantize_q8_0_row,
+)
 from llamojo.types import GGMLType, GGUFValueType
 
 
@@ -48,6 +51,70 @@ def test_q8_0_rounding() raises:
     src.unsafe_free()
     dst.unsafe_free()
     print("  ✓ Q8_0 rounds to nearest")
+
+
+def test_ggml_blocks() raises:
+    """ Q4_0, Q5_0, Q4_K and Q6_K decode to the same values as the blocks from ggml's reference code
+    (tools/gen_quant_fixture.py), and those are close to the originals."""
+    var raw: List[UInt8]
+    with open("tests/fixtures/ggml_quants.bin", "r") as f:
+        raw = f.read_bytes()
+    var n = Int(raw.unsafe_ptr().unsafe_bitcast[Int32]()[unsafe_offset=0])
+    var src = unsafe_alloc[Float32](n)
+    for i in range(n):
+        src[unsafe_offset=i] = raw.unsafe_ptr().unsafe_bitcast[Float32]()[unsafe_offset=1 + i]
+    var dst = unsafe_alloc[UInt8](4 * n)
+    var back = unsafe_alloc[Float32](n)
+    var want = unsafe_alloc[Float32](n)
+    var types: List[UInt32] = [GGMLType.Q4_0, GGMLType.Q5_0, GGMLType.Q4_K, GGMLType.Q6_K]
+    var sizes: List[Int] = [n // 32 * 18, n // 32 * 22, n // 256 * 144, n // 256 * 210]
+    var limits: List[Float32] = [0.1, 0.05, 0.08, 0.02]  # relative error on normally distributed values
+    var at = 4 + 4 * n
+    for t in range(4):
+        for i in range(4 * n):
+            dst[unsafe_offset=i] = 0xA5  # the result must not depend on what was there
+        if t == 0:
+            quantize_q4_0_row(src, dst, n)
+        elif t == 1:
+            quantize_q5_0_row(src, dst, n)
+        elif t == 2:
+            quantize_q4_k_row(src, dst, n)
+        else:
+            quantize_q6_k_row(src, dst, n)
+        if dst[unsafe_offset=sizes[t]] != 0xA5:
+            raise Error("type " + String(types[t]) + ": wrote past the end")
+        dequantize_row(types[t], dst, back, n)
+        for i in range(sizes[t]):
+            dst[unsafe_offset=i] = raw[at + i]
+        dequantize_row(types[t], dst, want, n)
+        at += sizes[t]
+        for i in range(n):
+            if back[unsafe_offset=i] != want[unsafe_offset=i]:
+                raise Error("type " + String(types[t]) + ": value " + String(i) + " is " + String(back[unsafe_offset=i])
+                            + ", with ggml " + String(want[unsafe_offset=i]))
+        var err: Float32 = 0
+        var power: Float32 = 0
+        for i in range(256):
+            err += (back[unsafe_offset=i] - src[unsafe_offset=i]) ** 2
+            power += src[unsafe_offset=i] ** 2
+        if not (err <= limits[t] * limits[t] * power):
+            raise Error("type " + String(types[t]) + " does not decode to the original values")
+    src.unsafe_free()
+    dst.unsafe_free()
+    back.unsafe_free()
+    want.unsafe_free()
+    if at != len(raw):
+        raise Error("the fixture has another size")
+    print("  ✓ Q4_0, Q5_0, Q4_K, Q6_K: same values as ggml")
+
+
+def test_unknown_type_refused() raises:
+    """ Q5_K has no quantizer: the tensor used to be written as F32 under a Q5_K label."""
+    var params = llama_model_quantize_default_params()
+    params.ftype = GGMLType.Q5_K
+    if llama_model_quantize("/tmp/llamojo_test_quantize_src.gguf", "/tmp/llamojo_test_quantize_dst.gguf", params) == 0:
+        raise Error("Q5_K was accepted")
+    print("  ✓ types without a quantizer are refused")
 
 
 def test_bf16_input_and_bool_array() raises:
@@ -134,7 +201,12 @@ def main() raises:
     except e:
         failed.append(String(e))
     try:
+        test_ggml_blocks()
+    except e:
+        failed.append(String(e))
+    try:
         test_bf16_input_and_bool_array()
+        test_unknown_type_refused()
     except e:
         failed.append(String(e))
     for i in range(len(failed)):

@@ -109,6 +109,7 @@ In Mojo 1.1.0, these are incorporated without modifying upstream repos:
 - Context initialization and activation scratchpad workspace: `llama_init_from_model`, `llama_free`.
 - Batch management: `llama_batch_init`, `llama_batch_get_one`, `llama_batch_free`.
 - Inference engine: `llama_decode`, `llama_encode`.
+- Quantization: `llama_model_quantize` writes Q4_0, Q5_0, Q8_0, Q4_K and Q6_K ([documentation](./docs/quantization.md)).
 - Logits & embeddings extraction: `llama_get_logits`, `llama_get_logits_ith`, `llama_get_embeddings`.
 - Model reflection: `llama_model_n_embd`, `llama_model_n_layer`, `llama_model_n_head`, `llama_model_n_head_kv`, `llama_model_n_ctx_train`, `llama_model_n_vocab`, `llama_model_desc`, `llama_model_meta_val_str`.
 

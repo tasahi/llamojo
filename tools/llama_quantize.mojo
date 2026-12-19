@@ -27,13 +27,14 @@ def main():
 
     var fname_in = args[1]
     var fname_out = args[2]
-    var ftype: Int32 = GGMLType.Q4_0
+    var ftype = GGMLType.Q4_0
 
     if len(args) > 3:
         try:
-            ftype = Int32(args[3])
+            ftype = UInt32(Int(String(args[3])))
         except:
-            ftype = GGMLType.Q4_0
+            print("Not a type number:", args[3])
+            return
 
     var qparams = llama_model_quantize_default_params()
     qparams.ftype = ftype
