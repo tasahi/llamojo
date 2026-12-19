@@ -13,7 +13,7 @@ from std.collections import List
 from std.memory import Pointer, bitcast
 from std.memory.alloc import unsafe_alloc
 
-from .backend.isa import f16_to_f32
+from .backend.isa import bf16_to_f32, f16_to_f32
 from .types import (
     GGUF_MAGIC,
     GGUF_VERSION,
@@ -39,34 +39,8 @@ from .gguf import (
 
 @always_inline
 def encode_f16(f: Float32) -> UInt16:
-    """ Encode a Float32 value into IEEE 754 binary16 bits."""
-    if f == Float32(0.0):
-        return UInt16(0)
-    var sign = UInt16(0)
-    var fd = Float64(f)
-    if fd < 0.0:
-        sign = UInt16(1)
-        fd = -fd
-    var e: Int = 0
-    if fd >= 1.0:
-        while fd >= 2.0:
-            fd *= 0.5
-            e += 1
-    else:
-        while fd < 1.0:
-            fd *= 2.0
-            e -= 1
-    var half_exp = e + 15
-    if half_exp < 0:
-        half_exp = 0
-    if half_exp > 31:
-        half_exp = 31
-    var mant = Int((fd - 1.0) * 1024.0 + 0.5)
-    if mant < 0:
-        mant = 0
-    if mant > 1023:
-        mant = 1023
-    return UInt16(Int(sign) << 15 | half_exp << 10 | mant)
+    """ Encode a Float32 value into IEEE 754 binary16 bits, rounding to nearest (ties to even)."""
+    return bitcast[DType.uint16](f.cast[DType.float16]())
 
 # ─── Parallel Block Quantizers ────────────────────────────────────────────────
 
@@ -203,7 +177,9 @@ def quantize_q8_0_row(
         for j in range(32):
             if vo + j >= n_elements:
                 break
-            var q = Int32(src[unsafe_offset=vo + j] * id)
+            # Round to nearest: a plain cast truncates and doubles the worst error
+            var v = src[unsafe_offset=vo + j] * id
+            var q = Int32(v + 0.5 if v >= 0 else v - 0.5)
             if q > 127:
                 q = 127
             if q < -128:
@@ -474,7 +450,7 @@ def _serialize_gguf_value(mut buf: List[UInt8], v: GGUFValue):
                     _append_u16(buf, UInt16(v.int_arr[i]))
                 elif at == GGUFValueType.INT8:
                     _append_i8(buf, Int8(v.int_arr[i]))
-                elif at == GGUFValueType.UINT8:
+                elif at == GGUFValueType.UINT8 or at == GGUFValueType.BOOL:
                     _append_u8(buf, UInt8(v.int_arr[i]))
                 else:
                     _append_i64(buf, v.int_arr[i])
@@ -553,10 +529,12 @@ def llama_model_quantize(
                 n_elements *= Int(ti.dims[d])
 
             # Determine whether to quantize (only 2D/3D weight matrices >= 512 elements)
-            var do_quant = (ti.n_dims >= 2) and (n_elements >= 512) and (ti.dtype == GGMLType.F32 or ti.dtype == GGMLType.F16)
+            var do_quant = (ti.n_dims >= 2) and (n_elements >= 512) and (ti.dtype == GGMLType.F32 or ti.dtype == GGMLType.F16 or ti.dtype == GGMLType.BF16)
+            if ti.dtype != GGMLType.F32 and ti.dtype != GGMLType.F16 and ti.dtype != GGMLType.BF16:
+                raise Error("cannot quantize " + ti.name + ": its type is " + String(ti.dtype) + ", not F32, F16 or BF16")
             var row_cols = Int(ti.dims[0]) if (ti.n_dims >= 1 and ti.dims[0] > 0) else n_elements
             var n_rows = n_elements // row_cols if row_cols > 0 else 1
-            var out_type = ti.dtype
+            var out_type = GGMLType.F32 if ti.dtype == GGMLType.BF16 else ti.dtype
             if do_quant:
                 if ti.name == "token_embd.weight" and (
                     params.token_embedding_type == GGMLType.Q8_0
@@ -648,9 +626,10 @@ def llama_model_quantize(
                     var src_u16 = Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=Int(ti.data_ptr))
                     for e in range(n_elements):
                         f32_buf[unsafe_offset=e] = f16_to_f32(src_u16[unsafe_offset=e])
-                else:
+                else:  # BF16: other types were refused above
+                    var src_u16 = Pointer[UInt16, MutUntrackedOrigin](unsafe_from_address=Int(ti.data_ptr))
                     for e in range(n_elements):
-                        f32_buf[unsafe_offset=e] = Float32(0.0)
+                        f32_buf[unsafe_offset=e] = bf16_to_f32(src_u16[unsafe_offset=e])
 
                 # Quantize into payload buffer row-by-row
                 var q_buf = unsafe_alloc[UInt8](q_bytes)

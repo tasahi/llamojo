@@ -15,6 +15,7 @@ INCLUDE_FLAGS="-I src -I vendor/llama2.mojo -I vendor/MojoLlama/src"
 
 TESTS=(
     "tests/test_gguf.mojo"
+    "tests/test_quantize.mojo"
     "tests/test_llama_api.mojo"
     "tests/test_kernels.mojo"
     "tests/test_gemm_quant.mojo"

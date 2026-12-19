@@ -832,7 +832,7 @@ def serialize_gguf_value(mut buf: List[UInt8], v: GGUFValue):
                     _append_u16(buf, UInt16(v.int_arr[i]))
                 elif at == GGUFValueType.INT8:
                     _append_i8(buf, Int8(v.int_arr[i]))
-                elif at == GGUFValueType.UINT8:
+                elif at == GGUFValueType.UINT8 or at == GGUFValueType.BOOL:
                     _append_u8(buf, UInt8(v.int_arr[i]))
                 else:
                     _append_i64(buf, v.int_arr[i])
