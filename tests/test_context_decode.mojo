@@ -26,6 +26,7 @@ from llamojo import (
     llama_batch_get_one,
     llama_batch_free,
     llama_decode,
+    llama_decode_layers,
     llama_get_logits,
     llama_get_logits_ith,
     llama_get_embeddings,
@@ -719,6 +720,47 @@ def test_batched_multi_seq_decode() raises:
     _check_batched_rollouts(48, n_threads=1, sliding_window=0, partial=True)
     print("  ✓ Batched logits are identical to one-at-a-time decoding")
 
+def test_layer_ranges_llama() raises:
+    """ A Llama-type model run as layer 0, then layer 1, gives the bits of a full run. Slots left incomplete can be
+    decoded again one token at a time (the path that does not use batches). MoE and partial models are refused."""
+    print("Testing layer ranges on a Llama-type model...")
+    var vocab = 48
+    var n = 10
+    var model = _random_model(vocab)
+    var ctx = _test_context(model, 32)
+    var batch = llama_batch_init(Int32(n), 0, 1)
+    for i in range(n):
+        batch.token[unsafe_offset=i] = Int32(_token(1, i, vocab))
+        batch.pos[unsafe_offset=i] = Int32(i)
+        batch.logits[unsafe_offset=i] = 1
+    assert_equal(llama_decode(ctx, batch), 0)
+    var want = unsafe_alloc[Float32](n * vocab)
+    for i in range(n * vocab):
+        want[unsafe_offset=i] = llama_get_logits_ith(ctx, 0)[unsafe_offset=i]
+    llama_kv_cache_clear(ctx)
+    var hidden = unsafe_alloc[Float32](n * 32)
+    assert_equal(llama_decode_layers(ctx, batch, 0, 1, hidden), 0)
+    assert_equal(_decode_one(ctx, 3, n, 0), -1)  # the earlier tokens lack layer 1
+    assert_equal(llama_decode_layers(ctx, batch, 1, 2, hidden), 0)
+    for i in range(n * vocab):
+        assert_equal(llama_get_logits_ith(ctx, 0)[unsafe_offset=i], want[unsafe_offset=i])
+    assert_equal(llama_decode_layers(ctx, batch, 0, 1, hidden), 0)
+    for i in range(n):
+        assert_equal(_decode_one(ctx, _token(1, i, vocab), i, 0), 0)
+        for v in range(vocab):
+            assert_almost_equal(llama_get_logits_ith(ctx, 0)[unsafe_offset=v], want[unsafe_offset=i * vocab + v], atol=1e-4)
+    llama_free(ctx)
+    llama_model_free(model)
+    var partial = _random_model(vocab, partial=True)
+    var ctx2 = _test_context(partial, 32)
+    assert_equal(llama_decode_layers(ctx2, batch, 0, 1, hidden), -1)
+    llama_free(ctx2)
+    llama_model_free(partial)
+    llama_batch_free(batch)
+    hidden.unsafe_free()
+    want.unsafe_free()
+    print("  ✓ Layer ranges on a Llama-type model")
+
 def main() raises:
     print("============================================================")
     print("Running Phase 3 Test Suite")
@@ -732,5 +774,6 @@ def main() raises:
     test_full_kv_cache_is_reported()
     test_state_roundtrip_multi_seq()
     test_batched_multi_seq_decode()
+    test_layer_ranges_llama()
     print("All Phase 3 tests passed! ✓")
 

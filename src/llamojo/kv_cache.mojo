@@ -139,6 +139,7 @@ struct LlamaKVCache(Movable):
     var k_q8: BytePtr
     var v_q8: BytePtr
     var cells: Pointer[LlamaKVCell, MutUntrackedOrigin]
+    var layers_done: Int32Ptr   # Per slot: layers whose K/V it holds (n_layers unless decoded by `llama_decode_layers`)
     var page_table: PageTable
     var has_paged: Bool
     var multi_seq_active: Bool
@@ -177,8 +178,10 @@ struct LlamaKVCache(Movable):
 
         # Allocate per-token metadata cells
         self.cells = unsafe_alloc[LlamaKVCell](self.max_ctx)
+        self.layers_done = unsafe_alloc[Int32](self.max_ctx)
         for i in range(self.max_ctx):
             self.cells[unsafe_offset=i] = LlamaKVCell()
+            self.layers_done[unsafe_offset=i] = Int32(self.n_layers)
 
         # Allocate KV buffers based on quantization type (only for n_layer_kv active storage layers)
         var total_floats = total_layer_tokens * self.kv_dim
@@ -278,8 +281,23 @@ struct LlamaKVCache(Movable):
             return
         self.cells[unsafe_offset=slot].pos = pos
         self.cells[unsafe_offset=slot].seq_id = seq_id
+        self.layers_done[unsafe_offset=slot] = Int32(self.n_layers)
         if seq_id >= 0 and seq_id < 64:
             self.cells[unsafe_offset=slot].seq_mask = UInt64(1) << UInt64(seq_id)
+
+    def find_slot(self, pos: llama_pos, seq_id: llama_seq_id) -> Int:
+        """ Slot that holds `pos` of `seq_id` (possibly shared with other sequences), or -1."""
+        for i in range(self.max_ctx):
+            if self.cells[unsafe_offset=i].pos == pos and self.has_seq(i, seq_id):
+                return i
+        return -1
+
+    def has_partial_slots(self) -> Bool:
+        """ True if a slot in use lacks the K/V of some layers."""
+        for i in range(self.max_ctx):
+            if self.cells[unsafe_offset=i].pos >= 0 and self.layers_done[unsafe_offset=i] < Int32(self.n_layers):
+                return True
+        return False
 
     def alloc_slot(mut self, pos: llama_pos, seq_id: llama_seq_id) -> Int:
         """ Allocate or reuse a physical KV slot for `(seq_id, pos)`, or return -1 if the cache is full."""
@@ -307,14 +325,18 @@ struct LlamaKVCache(Movable):
     def can_alloc(mut self, positions: Pointer[llama_pos, MutUntrackedOrigin], seq_ids: List[llama_seq_id]) -> Bool:
         """ Return True if every `(seq_ids[i], positions[i])` fits; cell metadata is left unchanged."""
         var saved = unsafe_alloc[LlamaKVCell](self.max_ctx)
+        var saved_done = unsafe_alloc[Int32](self.max_ctx)
         unsafe_memcpy(dest=saved, src=self.cells, count=self.max_ctx)
+        unsafe_memcpy(dest=saved_done, src=self.layers_done, count=self.max_ctx)
         var ok = True
         for i in range(len(seq_ids)):
             if self.alloc_slot(positions[unsafe_offset=i], seq_ids[i]) < 0:
                 ok = False
                 break
         unsafe_memcpy(dest=self.cells, src=saved, count=self.max_ctx)
+        unsafe_memcpy(dest=self.layers_done, src=saved_done, count=self.max_ctx)
         saved.unsafe_free()
+        saved_done.unsafe_free()
         return ok
 
     def prefix_restore(mut self, prompt_len: llama_pos):
@@ -393,6 +415,7 @@ struct LlamaKVCache(Movable):
             if Int(self.v_q8) != 0:
                 self.v_q8.unsafe_free()
             self.cells.unsafe_free()
+            self.layers_done.unsafe_free()
             if self.has_paged:
                 self.page_table.deinit_storage()
             self.allocated = False

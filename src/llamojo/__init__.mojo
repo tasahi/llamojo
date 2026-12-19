@@ -219,6 +219,7 @@ from .llama import (
     llama_batch_get_one,
     llama_batch_free,
     llama_decode,
+    llama_decode_layers,
     llama_encode,
     llama_get_logits,
     llama_get_logits_ith,

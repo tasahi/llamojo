@@ -1,7 +1,7 @@
 """Reference for `tools/gemma4_text_parity.mojo`: a tiny random Gemma 4 text model whose shapes
 differ from E2B, its GGUF (llama.cpp converter, placeholder vocabulary) and the HF logits.
 
-    python tools/gemma4_text_reference.py <llama.cpp dir> <out dir> [--student]
+    python tools/gemma4_text_reference.py <llama.cpp dir> <out dir> [--student] [--small]
 
 Writes <out>/tiny.gguf, ids.bin (int32 [n]) and logits.bin (float32 [n, vocab]), and for training:
 
@@ -12,8 +12,12 @@ Writes <out>/tiny.gguf, ids.bin (int32 [n]) and logits.bin (float32 [n, vocab]),
 
 By default the last two layers share K/V and have a double-width FFN, as in E2B. `--student` gives the
 shape of Learn-Refine's student instead: 4 sliding layers per global one, 1 KV head, no sharing.
+
+`--small` halves every width and writes only tiny.gguf, ids.bin, logits.bin and hidden.bin (float32
+[layers, n, hidden]). tests/fixtures/gemma4_tiny and gemma4_tiny_student are made this way.
 """
 import json
+import shutil
 import sys
 from pathlib import Path
 
@@ -23,6 +27,7 @@ from safetensors.torch import save_file
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
 STUDENT = "--student" in sys.argv
+SMALL = "--small" in sys.argv
 llama_dir, out = [Path(a) for a in sys.argv[1:] if not a.startswith("--")]
 out.mkdir(parents=True, exist_ok=True)
 sys.path[:0] = [str(llama_dir / "gguf-py"), str(llama_dir)]
@@ -43,6 +48,9 @@ if STUDENT:
         num_kv_shared_layers=0, num_attention_heads=4, num_key_value_heads=1, head_dim=32, global_head_dim=64,
         intermediate_size=160, use_double_wide_mlp=False,
     )
+if SMALL:
+    for key in ("hidden_size", "hidden_size_per_layer_input", "head_dim", "global_head_dim", "intermediate_size"):
+        shape[key] //= 2
 cfg = Gemma4TextConfig(
     vocab_size=VOCAB, vocab_size_per_layer_input=VOCAB, sliding_window=8, max_position_embeddings=128,
     initializer_range=0.1, tie_word_embeddings=True, **shape,
@@ -53,6 +61,9 @@ with torch.no_grad():  # norms / scalars default to constants; randomise so ever
     for name, p in model.named_parameters():
         if p.ndim <= 1:
             p.copy_(0.5 + torch.rand_like(p))
+    if SMALL:
+        for layer in model.model.layers:   # a buffer, 1 by default
+            layer.layer_scalar.copy_(0.5 + torch.rand_like(layer.layer_scalar))
 hf_dir = out / "hf"
 model.save_pretrained(hf_dir)
 # the converter counts the tokenizer entries to trim the embedding table
@@ -107,6 +118,10 @@ for l, layer in enumerate(model.model.layers):
     layer.register_forward_hook(lambda _m, _i, o, l=l: hidden.__setitem__(
         f"layer.{l}", (o[0] if isinstance(o, tuple) else o).detach()[0].clone()))
 logits = model(ids, use_cache=False).logits[0]
+if SMALL:
+    torch.stack([hidden[f"layer.{l}"] for l in range(len(hidden))]).numpy().tofile(out / "hidden.bin")
+    shutil.rmtree(hf_dir)
+    sys.exit()
 loss = torch.nn.functional.cross_entropy(logits[:-1], ids[0, 1:])
 loss.backward()
 

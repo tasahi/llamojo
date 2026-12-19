@@ -61,6 +61,7 @@ from .backend import (
     forward_layer_dense,
     dense_batch_supported,
     forward_dense_batch,
+    gemma4_ple_batch,
     lm_head_batch,
     DENSE_UBATCH,
     forward_gemma4_single_token,
@@ -949,75 +950,221 @@ def _collect_attn_slots(
         if ctx[].kv_cache.has_seq(i, seq_id):
             var cell_pos = Int(ctx[].kv_cache.cells[unsafe_offset=i].pos)
             if cell_pos >= min_pos and cell_pos <= pos:
-                dst[unsafe_offset=n] = Int32(i)
+                # In order of position, so that the sums do not depend on which slots the sequence got
+                var at = n
+                while at > 0 and Int(ctx[].kv_cache.cells[unsafe_offset=Int(dst[unsafe_offset=at - 1])].pos) > cell_pos:
+                    dst[unsafe_offset=at] = dst[unsafe_offset=at - 1]
+                    at -= 1
+                dst[unsafe_offset=at] = Int32(i)
                 n += 1
     return n
 
-def _decode_multi_seq_batched(ctx: llama_context_p, batch: llama_batch):
-    """ Decode tokens of any mix of sequences, up to `DENSE_UBATCH` through each layer together.
+@fieldwise_init
+struct LayerRun(ImplicitlyCopyable, Copyable, Movable):
+    """ The layers a batch goes through, and where their outputs are read and written (see `llama_decode_layers`)."""
+    var first: Int                                      # first layer to run
+    var end: Int                                        # one past the last
+    var hidden: FloatPtr                                # [n_tokens, dim], in and out; null: not used
+    var tap_index: Pointer[Int32, MutUntrackedOrigin]   # per layer: row in `taps`, or -1; null: no taps
+    var taps: FloatPtr                                  # [n_taps, n_tokens, dim]
 
-    Equivalent to decoding the entries one at a time in batch order. The caller has checked that the
-    batch fits in the KV cache and that the model supports `forward_dense_batch`.
+
+def _batch_seq(batch: llama_batch, i: Int) -> llama_seq_id:
+    return batch.seq_id[unsafe_offset=i][unsafe_offset=0] if Int(batch.seq_id) != 0 else 0
+
+
+def _layer_run_possible(ctx: llama_context_p, batch: llama_batch, multi_seq: Bool, run: LayerRun) -> Bool:
+    """ Check that the cache holds every K/V that the batch will read: the layers before `run.first` for its own
+    tokens, and the layers before `run.end` for the earlier tokens of each sequence."""
+    ref kv = ctx[].kv_cache
+    var n_layers = ctx[].model[].config.n_layers
+    if run.first == 0 and run.end == n_layers and not kv.has_partial_slots():
+        return True
+    var done = unsafe_alloc[Int32](kv.max_ctx)  # as it will be after the tokens checked so far
+    unsafe_memcpy(dest=done, src=kv.layers_done, count=kv.max_ctx)
+    var ok = True
+    for t in range(Int(batch.n_tokens)):
+        var pos = batch.pos[unsafe_offset=t]
+        var sid = _batch_seq(batch, t) if multi_seq else 0
+        var own = kv.find_slot(pos, sid)
+        if run.first > 0 and (own < 0 or done[unsafe_offset=own] < Int32(run.first)):
+            ok = False
+            break
+        if own >= 0:
+            done[unsafe_offset=own] = Int32(run.end) if run.first == 0 else max(done[unsafe_offset=own], Int32(run.end))
+        for i in range(kv.max_ctx):
+            if kv.has_seq(i, sid) and kv.cells[unsafe_offset=i].pos < pos and done[unsafe_offset=i] < Int32(run.end):
+                ok = False
+        if not ok:
+            break
+    done.unsafe_free()
+    return ok
+
+
+def _decode_batched(ctx: llama_context_p, batch: llama_batch, multi_seq: Bool, run: LayerRun):
+    """ Decode a batch with up to `DENSE_UBATCH` tokens going through each layer together.
+
+    Equivalent to decoding the entries one at a time in batch order. With `multi_seq`, tokens of any mix of
+    sequences use slots of the KV cache; otherwise the cache is indexed by position. The caller has checked
+    that the batch fits in the cache and that the model supports `forward_dense_batch`.
     """
     var model = ctx[].model
-    var dim = model[].config.hidden_dim
+    var cfg = model[].config
+    var dim = cfg.hidden_dim
     var max_ctx = ctx[].max_ctx
     var n_tokens = Int(batch.n_tokens)
     var ubatch = min(n_tokens, DENSE_UBATCH)
     var hidden = unsafe_alloc[Float32](ubatch * dim)
-    var kv_slots = unsafe_alloc[Int32](ubatch)
-    var attn_slots = unsafe_alloc[Int32](ubatch * max_ctx)
-    var n_attn_slots = unsafe_alloc[Int32](ubatch)
-    # Gemma 3: `attn_slots` is the global-layer list (no window), these the sliding-layer list.
-    var g3 = model[].config.arch == "gemma3"
-    var swa_window = model[].config.sliding_window
-    var attn_slots_swa = unsafe_alloc[Int32](ubatch * max_ctx) if g3 else null_ptr[Int32]()
-    var n_attn_slots_swa = unsafe_alloc[Int32](ubatch) if g3 else null_ptr[Int32]()
-    var read_by = unsafe_alloc[Int32](max_ctx)  # last ubatch (by start index) that attends each slot
-    for i in range(max_ctx):
-        read_by[unsafe_offset=i] = -1
+    var g4 = cfg.arch == "gemma4"
+    # Gemma 3 and 4: `attn_slots` is the global-layer list (no window), `attn_slots_swa` the sliding-layer list.
+    var gemma = g4 or cfg.arch == "gemma3"
+    var kv_slots = null_ptr[Int32]()
+    var attn_slots = null_ptr[Int32]()
+    var n_attn_slots = null_ptr[Int32]()
+    var attn_slots_swa = null_ptr[Int32]()
+    var n_attn_slots_swa = null_ptr[Int32]()
+    var read_by = null_ptr[Int32]()  # last ubatch (by start index) that attends each slot
+    if multi_seq:
+        kv_slots = unsafe_alloc[Int32](ubatch)
+        attn_slots = unsafe_alloc[Int32](ubatch * max_ctx)
+        n_attn_slots = unsafe_alloc[Int32](ubatch)
+        read_by = unsafe_alloc[Int32](max_ctx)
+        for i in range(max_ctx):
+            read_by[unsafe_offset=i] = -1
+        if gemma:
+            attn_slots_swa = unsafe_alloc[Int32](ubatch * max_ctx)
+            n_attn_slots_swa = unsafe_alloc[Int32](ubatch)
+    # Gemma 4 per-layer embeddings, computed from the input embeddings even when the run starts at a later layer
+    var has_ple = g4 and Int(model[].per_layer_token_embd) != 0 and Int(model[].per_layer_model_proj) != 0
+    var ple = null_ptr[Float32]()
+    var embd = hidden
+    if has_ple:
+        ple = unsafe_alloc[Float32](ubatch * cfg.n_layers * cfg.ple_dim)
+        if run.first > 0:
+            embd = unsafe_alloc[Float32](ubatch * dim)
 
     var start = 0
     while start < n_tokens:
         var n = 0
         while n < ubatch and start + n < n_tokens:
             var pos = batch.pos[unsafe_offset=start + n]
-            var sid = batch.seq_id[unsafe_offset=start + n][unsafe_offset=0] if Int(batch.seq_id) != 0 else 0
-            var slot = ctx[].kv_cache.alloc_slot(pos, sid)
-            # An earlier token of this ubatch attends the slot being overwritten (a position decoded
-            # twice): run that token first. Allocating again in the next ubatch returns the same slot.
-            if read_by[unsafe_offset=slot] == Int32(start):
-                break
-            kv_slots[unsafe_offset=n] = Int32(slot)
-            var mine = attn_slots.unsafe_offset(n * max_ctx)
-            var n_mine = _collect_attn_slots(ctx, sid, Int(pos), mine, 0 if g3 else -1)
-            n_attn_slots[unsafe_offset=n] = Int32(n_mine)
-            if g3:
-                n_attn_slots_swa[unsafe_offset=n] = Int32(
-                    _collect_attn_slots(ctx, sid, Int(pos), attn_slots_swa.unsafe_offset(n * max_ctx), swa_window)
-                )
-            for i in range(n_mine):
-                read_by[unsafe_offset=Int(mine[unsafe_offset=i])] = Int32(start)
-            _load_token_embedding(model, batch, start + n, hidden.unsafe_offset(n * dim))
+            var sid = _batch_seq(batch, start + n) if multi_seq else 0
+            var slot = Int(pos)
+            if run.first > 0:
+                slot = ctx[].kv_cache.find_slot(pos, sid)
+            elif multi_seq:
+                slot = ctx[].kv_cache.alloc_slot(pos, sid)
+            else:
+                ctx[].kv_cache.mark_cell(slot, pos, 0)
+            if multi_seq:
+                # An earlier token of this ubatch attends the slot being overwritten (a position decoded
+                # twice): run that token first. Allocating again in the next ubatch returns the same slot.
+                if read_by[unsafe_offset=slot] == Int32(start):
+                    break
+                kv_slots[unsafe_offset=n] = Int32(slot)
+                var mine = attn_slots.unsafe_offset(n * max_ctx)
+                var n_mine = _collect_attn_slots(ctx, sid, Int(pos), mine, 0 if gemma else -1)
+                n_attn_slots[unsafe_offset=n] = Int32(n_mine)
+                if gemma:
+                    n_attn_slots_swa[unsafe_offset=n] = Int32(_collect_attn_slots(
+                        ctx, sid, Int(pos), attn_slots_swa.unsafe_offset(n * max_ctx), cfg.sliding_window
+                    ))
+                for i in range(n_mine):
+                    read_by[unsafe_offset=Int(mine[unsafe_offset=i])] = Int32(start)
+            var done = Int32(run.end)
+            if run.first > 0:
+                done = max(done, ctx[].kv_cache.layers_done[unsafe_offset=slot])
+                unsafe_memcpy(dest=hidden.unsafe_offset(n * dim), src=run.hidden.unsafe_offset((start + n) * dim), count=dim)
+            ctx[].kv_cache.layers_done[unsafe_offset=slot] = done
+            if run.first == 0 or has_ple:
+                _load_token_embedding(model, batch, start + n, embd.unsafe_offset(n * dim))
             n += 1
+        if has_ple:
+            gemma4_ple_batch(
+                cfg, run.first, run.end, n,
+                null_ptr[Int32]() if Int(batch.embd) != 0 else batch.token.unsafe_offset(start), embd,
+                model[].per_layer_token_embd, model[].per_layer_token_embd_type,
+                model[].per_layer_model_proj, model[].per_layer_model_proj_type, model[].per_layer_proj_norm,
+                ple, ctx[].pool.workers,
+            )
         forward_dense_batch(
-            model[].layers.unsafe_ptr(), model[].config, n, batch.pos.unsafe_offset(start), hidden,
+            model[].layers.unsafe_ptr(), cfg, n, batch.pos.unsafe_offset(start), hidden,
             ctx[].kv_cache.k_f32, ctx[].kv_cache.v_f32, max_ctx, ctx[].pool.sh,
             kv_slots=kv_slots, attn_slots=attn_slots, n_attn_slots=n_attn_slots,
             attn_slots_swa=attn_slots_swa, n_attn_slots_swa=n_attn_slots_swa,
+            ple=ple, first_layer=run.first, end_layer=run.end,
+            tap_index=run.tap_index, taps=run.taps.unsafe_offset(start * dim), tap_stride=n_tokens * dim,
         )
-        _emit_dense_outputs(ctx, batch, start, n, hidden)
+        if Int(run.hidden) != 0:
+            unsafe_memcpy(dest=run.hidden.unsafe_offset(start * dim), src=hidden, count=n * dim)
+        if run.end == cfg.n_layers:
+            _emit_dense_outputs(ctx, batch, start, n, hidden)
         unsafe_memcpy(dest=ctx[].x, src=hidden.unsafe_offset((n - 1) * dim), count=dim)
         start += n
 
+    if Int(embd) != Int(hidden):
+        embd.unsafe_free()
     hidden.unsafe_free()
-    kv_slots.unsafe_free()
-    attn_slots.unsafe_free()
-    n_attn_slots.unsafe_free()
-    read_by.unsafe_free()
-    if g3:
-        attn_slots_swa.unsafe_free()
-        n_attn_slots_swa.unsafe_free()
+    if has_ple:
+        ple.unsafe_free()
+    if multi_seq:
+        kv_slots.unsafe_free()
+        attn_slots.unsafe_free()
+        n_attn_slots.unsafe_free()
+        read_by.unsafe_free()
+        if gemma:
+            attn_slots_swa.unsafe_free()
+            n_attn_slots_swa.unsafe_free()
+
+
+def llama_decode_layers(
+        ctx: llama_context_p,
+        batch: llama_batch,
+        first_layer: Int,
+        end_layer: Int,
+        hidden: FloatPtr = null_ptr[Float32](),
+        capture: List[Int] = List[Int](),
+        captured: FloatPtr = null_ptr[Float32](),
+    ) -> Int32:
+    """ Run only layers `[first_layer, end_layer)` on `batch`.
+
+    `hidden[n_tokens, dim]` receives the output of the last layer run, before the output norm. When `first_layer`
+    is not 0, it must hold the output of layer `first_layer - 1` on entry, and the same tokens must have gone
+    through the layers before it already: their K/V is taken from the cache. Logits are computed when `end_layer`
+    is the number of layers. `captured[len(capture), n_tokens, dim]` receives the outputs of the layers listed in
+    `capture`.
+
+    This runs the first layers for a decision, and the rest only when it is needed:
+
+        llama_decode_layers(ctx, batch, 0, k, hidden)
+        llama_decode_layers(ctx, batch, k, n_layers, hidden)
+
+    Returns 0 on success, 1 if the batch does not fit in the KV cache, and -1 for invalid arguments, for models
+    outside the batched path (MoE), and when a token, or an earlier one of its sequence, has not been through the
+    layers that are needed. On a nonzero return nothing is decoded.
+    """
+    if Int(ctx) == 0 or batch.n_tokens <= 0:
+        return -1
+    var n_layers = ctx[].model[].config.n_layers
+    if first_layer < 0 or first_layer >= end_layer or end_layer > n_layers:
+        return -1
+    if (first_layer > 0 and Int(hidden) == 0) or (len(capture) > 0 and Int(captured) == 0):
+        return -1
+    var tap_index = unsafe_alloc[Int32](n_layers)
+    for l in range(n_layers):
+        tap_index[unsafe_offset=l] = -1
+    var ok = True
+    for i in range(len(capture)):
+        if capture[i] < first_layer or capture[i] >= end_layer or tap_index[unsafe_offset=capture[i]] >= 0:
+            ok = False
+            break
+        tap_index[unsafe_offset=capture[i]] = Int32(i)
+    var res: Int32 = -1
+    if ok:
+        res = _decode(ctx, batch, LayerRun(first_layer, end_layer, hidden, tap_index, captured))
+    tap_index.unsafe_free()
+    return res
+
 
 def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     """ Run full autoregressive transformer forward pass on tokens in `batch`.
@@ -1027,7 +1174,14 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     """
     if Int(ctx) == 0 or batch.n_tokens <= 0:
         return -1
+    var all_layers = LayerRun(
+        0, ctx[].model[].config.n_layers, null_ptr[Float32](), null_ptr[Int32](), null_ptr[Float32]()
+    )
+    return _decode(ctx, batch, all_layers)
 
+
+def _decode(ctx: llama_context_p, batch: llama_batch, run: LayerRun) -> Int32:
+    """ `llama_decode` and `llama_decode_layers` after the checks of their arguments."""
     var model = ctx[].model
     var cfg = model[].config
     var dim = cfg.hidden_dim
@@ -1036,10 +1190,17 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
     var sh = ctx[].pool.sh
     var workers = ctx[].pool.workers
 
+    var g4 = cfg.arch == "gemma4"
+    var batched = dense_batch_supported(model[].layers.unsafe_ptr(), cfg.n_layers, g4)
+    var partial_run = run.first != 0 or run.end != cfg.n_layers or Int(run.hidden) != 0 or Int(run.tap_index) != 0
+    if partial_run and not batched:
+        return -1
+
     # Dense models switch to slot-indexed KV once any sequence other than 0 is used. The switch is
     # sticky: position-indexed writes would overwrite slots owned by other sequences.
-    var multi_seq = cfg.arch != "gemma4" and ctx[].kv_cache.multi_seq_active
-    if cfg.arch != "gemma4" and not multi_seq and Int(batch.seq_id) != 0:
+    var slots_possible = batched or not g4
+    var multi_seq = slots_possible and ctx[].kv_cache.multi_seq_active
+    if slots_possible and not multi_seq and Int(batch.seq_id) != 0:
         for t in range(n_tokens):
             if batch.seq_id[unsafe_offset=t][unsafe_offset=0] != 0:
                 multi_seq = True
@@ -1050,16 +1211,21 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
         var seq_ids = List[llama_seq_id]()
         for t in range(n_tokens):
             seq_ids.append(batch.seq_id[unsafe_offset=t][unsafe_offset=0] if Int(batch.seq_id) != 0 else 0)
-        if not ctx[].kv_cache.can_alloc(batch.pos, seq_ids):
+        if run.first == 0 and not ctx[].kv_cache.can_alloc(batch.pos, seq_ids):
             return 1
+        if not _layer_run_possible(ctx, batch, True, run):
+            return -1
         ctx[].kv_cache.multi_seq_active = True
     else:
         for t in range(n_tokens):
             var p = Int(batch.pos[unsafe_offset=t])
             if p < 0 or p >= ctx[].max_ctx:
                 return 1
+        if not _layer_run_possible(ctx, batch, False, run):
+            return -1
 
-    if cfg.arch == "gemma4":
+    if g4 and not batched:
+        # Incomplete models (tests): one token at a time, one sequence
         var has_embd = Int(batch.embd) != 0
         for tok_idx in range(n_tokens):
             var pos = Int(batch.pos[unsafe_offset=tok_idx])
@@ -1156,33 +1322,14 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
         ctx[].n_tokens += n_tokens
         return 0
 
-    # Dense architectures (Llama, Mistral, Ministral, Gemma 3)
-    var layers = model[].layers.unsafe_ptr()
-    var g3 = cfg.arch == "gemma3"
-    if g3 and not dense_batch_supported(layers, cfg.n_layers):
+    # Dense architectures (Llama, Mistral, Ministral, Gemma 3 and 4)
+    var gemma = g4 or cfg.arch == "gemma3"
+    if gemma and not batched:
         return -1  # Gemma 3 runs only in the batched path (the loader checks every tensor)
-    if multi_seq and dense_batch_supported(layers, cfg.n_layers):
-        # Single tokens too, so that logits do not depend on how the sequences are grouped in batches
-        _decode_multi_seq_batched(ctx, batch)
-    elif (n_tokens > 1 or g3) and not multi_seq and dense_batch_supported(layers, cfg.n_layers):
-        # Batched prefill: up to DENSE_UBATCH tokens go through each layer together
-        var ubatch = min(n_tokens, DENSE_UBATCH)
-        var hidden = unsafe_alloc[Float32](ubatch * dim)
-        var start = 0
-        while start < n_tokens:
-            var n = min(ubatch, n_tokens - start)
-            for t in range(n):
-                _load_token_embedding(model, batch, start + t, hidden.unsafe_offset(t * dim))
-                var p = batch.pos[unsafe_offset=start + t]
-                ctx[].kv_cache.mark_cell(Int(p), p, 0)
-            forward_dense_batch(
-                layers, cfg, n, batch.pos.unsafe_offset(start), hidden,
-                ctx[].kv_cache.k_f32, ctx[].kv_cache.v_f32, ctx[].max_ctx, sh,
-            )
-            _emit_dense_outputs(ctx, batch, start, n, hidden)
-            unsafe_memcpy(dest=ctx[].x, src=hidden.unsafe_offset((n - 1) * dim), count=dim)
-            start += n
-        hidden.unsafe_free()
+    if batched and (n_tokens > 1 or multi_seq or gemma or partial_run):
+        # With several sequences also single tokens, so that logits do not depend on how the sequences are
+        # grouped in batches
+        _decode_batched(ctx, batch, multi_seq, run)
     elif multi_seq:
         # MoE and partial models: one token at a time
         var attn_slots = unsafe_alloc[Int32](ctx[].max_ctx)
@@ -1267,7 +1414,8 @@ def llama_decode(ctx: llama_context_p, batch: llama_batch) -> Int32:
             # Outputs must be taken now: ctx.x is overwritten by the next token
             _emit_dense_outputs(ctx, batch, tok_idx, 1, ctx[].x)
 
-    ctx[].n_tokens += n_tokens
+    if run.first == 0:
+        ctx[].n_tokens += n_tokens
     return 0
 
 def llama_encode(ctx: llama_context_p, batch: llama_batch) -> Int32:
@@ -1426,8 +1574,11 @@ def llama_state_get_size(ctx: llama_context_p) -> UInt64:
     return UInt64(STATE_HEADER_BYTES + cells_bytes + k_f32_bytes + v_f32_bytes + k_q8_bytes + v_q8_bytes)
 
 def llama_state_get_data(ctx: llama_context_p, dst: BytePtr, size: UInt64) -> UInt64:
-    """ Serialize context state into dst buffer. Returns number of bytes written."""
-    if Int(ctx) == 0 or Int(dst) == 0:
+    """ Serialize context state into dst buffer. Returns number of bytes written.
+
+    Returns 0 if a token has been through some layers only (`llama_decode_layers`): the format has no place for that.
+    """
+    if Int(ctx) == 0 or Int(dst) == 0 or ctx[].kv_cache.has_partial_slots():
         return 0
     var needed = llama_state_get_size(ctx)
     if size < needed:
@@ -1520,6 +1671,8 @@ def llama_state_set_data(ctx: llama_context_p, src: BytePtr, size: UInt64) -> UI
 
     ctx[].n_tokens = saved_n_tokens
     ctx[].kv_cache.multi_seq_active = u64_ptr[unsafe_offset=4] != 0
+    for i in range(ctx[].kv_cache.max_ctx):
+        ctx[].kv_cache.layers_done[unsafe_offset=i] = Int32(ctx[].kv_cache.n_layers)
 
     var off: Int = STATE_HEADER_BYTES
 

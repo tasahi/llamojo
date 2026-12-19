@@ -101,7 +101,7 @@ from .models import (
     dense_attn_scale,
 )
 from .kernels_gemm_quant import gemm_quant_rows
-from .models_batch import dense_batch_supported, forward_dense_batch, lm_head_batch, DENSE_UBATCH
+from .models_batch import dense_batch_supported, forward_dense_batch, gemma4_ple_batch, lm_head_batch, DENSE_UBATCH
 from .gemma4 import (
     is_gemma4_swa_layer,
     gemma4_kv_stride,

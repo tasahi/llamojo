@@ -5,6 +5,7 @@ type: "index"
 description: "Detailed phase-by-phase implementation logs, architectural milestones, and verification reports for the llamojo CPU inference engine."
 entries:
   - gemma3_loader_tokenizer.md
+  - gemma4_batched_decoding.md
   - gemma4_implementation_plan.md
   - gemma4_phase1_implementation.md
   - gemma4_phase2_implementation.md
@@ -146,6 +147,7 @@ Integrating Mistral AI's edge-optimized Ministral 3 3B architecture (GQA, 256k-c
 | [**Ministral 3 3B Acceleration: Phase 5**](./phase5_ministral3_acceleration.md) | `reference` | Completed | 4-Row GEMV Register Tiling (`dot_q4_k_q8_k_4rows`, `dot_q6_k_q8_k_4rows`), 75% activation load reduction, 3.52 tok/s generation throughput surpassing `llama.cpp`. |
 | [**Ministral 3 3B Acceleration: Phase 6**](./phase6_ministral3_acceleration.md) | `reference` | Completed | Batched Prompt GEMM & Unified Persistent Dispatch: eliminated 259 runtime thread pool dispatches per batch, achieving 3.97 tok/s prefill and 3.77 tok/s generation (124.5% & 127.3% of `llama.cpp`). |
 | [**Gemma 3: GGUF Loader, Tokenizer and Forward Pass**](./gemma3_loader_tokenizer.md) | `reference` | Completed | `gemma3` config and per-layer plan (5 sliding : 1 global, RoPE base 1e4 / 1e6), tensor shape checks, `<end_of_turn>` EOT, always-split USER_DEFINED pieces (token ids match Hugging Face on 15,420 cases); batched single- and multi-sequence forward pass with Q/K norms, post-norms, tanh-GELU and per-layer windows (logits within 1.3e-4 of a float64 reference). |
+| [**Gemma 4: Batched Decoding and Layer Ranges**](./gemma4_batched_decoding.md) | `reference` | Completed | Gemma 4 text in the batched path with several sequences; `llama_decode_layers` to run part of the layers, return hidden states and continue later. Prefill of E2B about 20 times faster. |
 
 ---
 

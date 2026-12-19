@@ -124,6 +124,7 @@ All detailed engineering execution phases, benchmark reports, and step-by-step v
 
 - 📑 [**Browse All Implementation Phases (`docs/phases/index.md`)**](./phases/index.md)
   - **Gemma 4 Architecture (Phases 1–5)**: PLE, per-head RMSNorm, GeGLU, alternating SWA/global attention.
+  - **Gemma 4 Batched Decoding**: several sequences, and `llama_decode_layers` to run part of the layers.
   - **SIMD Kernel Acceleration (Phases 1–7)**: Unrolled SIMD loops, thread pooling, cacheline alignment, activation quantization to Q8, 2-row register tiling, AVX2 intrinsics.
   - **Python C-ABI Shared Library (Phases 1–3)**: `libllamojo.so`, ctypes bindings, streaming generators, pip packaging.
   - **Grammar-Constrained Decoding & LoRA (Steps 1–5)**: GBNF compiler, token logits masking, and runtime dynamic LoRA swapping.

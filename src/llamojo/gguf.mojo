@@ -416,6 +416,7 @@ struct GGUFContext(Movable):
 
         # Gemma 4 specific architectural metadata
         if arch == "gemma4":
+            cfg.embd_scale = sqrt(Float32(cfg.hidden_dim))
             cfg.shared_kv_layers = self.get_int("gemma4.attention.shared_kv_layers", 0)
             cfg.sliding_window = self.get_int("gemma4.attention.sliding_window", 512)
             cfg.ple_dim = self.get_int("gemma4.embedding_length_per_layer_input", 256)
