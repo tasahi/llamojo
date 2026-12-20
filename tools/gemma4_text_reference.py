@@ -1,7 +1,7 @@
 """Reference for `tools/gemma4_text_parity.mojo`: a tiny random Gemma 4 text model whose shapes
 differ from E2B, its GGUF (llama.cpp converter, placeholder vocabulary) and the HF logits.
 
-    python tools/gemma4_text_reference.py <llama.cpp dir> <out dir> [--student] [--small]
+    python tools/gemma4_text_reference.py <llama.cpp dir> <out dir> [--student] [--small [--grads]] [--softcap=<c>]
 
 Writes <out>/tiny.gguf, ids.bin (int32 [n]) and logits.bin (float32 [n, vocab]), and for training:
 
@@ -14,7 +14,11 @@ By default the last two layers share K/V and have a double-width FFN, as in E2B.
 shape of Learn-Refine's student instead: 4 sliding layers per global one, 1 KV head, no sharing.
 
 `--small` halves every width and writes only tiny.gguf, ids.bin, logits.bin and hidden.bin (float32
-[layers, n, hidden]). tests/fixtures/gemma4_tiny and gemma4_tiny_student are made this way.
+[layers, n, hidden]). tests/fixtures/gemma4_tiny and gemma4_tiny_student are made this way. With `--grads`
+it also writes grads.safetensors and computes every reference in FP64 (stored as FP32); ggojo's fixtures of
+the same names add `--grads --softcap=2`.
+
+`--softcap=<c>` sets the final logit softcap, c * tanh(logits / c). E2B has 30; the default here is none.
 """
 import json
 import shutil
@@ -28,6 +32,8 @@ from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 
 STUDENT = "--student" in sys.argv
 SMALL = "--small" in sys.argv
+SMALL_GRADS = SMALL and "--grads" in sys.argv
+SOFTCAP = next((float(a.split("=")[1]) for a in sys.argv if a.startswith("--softcap=")), None)
 llama_dir, out = [Path(a) for a in sys.argv[1:] if not a.startswith("--")]
 out.mkdir(parents=True, exist_ok=True)
 sys.path[:0] = [str(llama_dir / "gguf-py"), str(llama_dir)]
@@ -53,7 +59,7 @@ if SMALL:
         shape[key] //= 2
 cfg = Gemma4TextConfig(
     vocab_size=VOCAB, vocab_size_per_layer_input=VOCAB, sliding_window=8, max_position_embeddings=128,
-    initializer_range=0.1, tie_word_embeddings=True, **shape,
+    initializer_range=0.1, tie_word_embeddings=True, final_logit_softcapping=SOFTCAP, **shape,
 )
 cfg._attn_implementation = "eager"
 model = Gemma4ForCausalLM(cfg).eval()
@@ -85,6 +91,8 @@ cls.set_vocab = set_vocab
 cls(hf_dir, gguf.LlamaFileType.ALL_F32, out / "tiny.gguf").write()
 
 ids = torch.randint(2, VOCAB, (1, 30))
+if SMALL_GRADS:
+    model.double()
 with torch.no_grad():
     logits = model(ids, use_cache=False).logits[0]
 ids[0].numpy().astype(np.int32).tofile(out / "ids.bin")
@@ -119,9 +127,10 @@ for l, layer in enumerate(model.model.layers):
         f"layer.{l}", (o[0] if isinstance(o, tuple) else o).detach()[0].clone()))
 logits = model(ids, use_cache=False).logits[0]
 if SMALL:
-    torch.stack([hidden[f"layer.{l}"] for l in range(len(hidden))]).numpy().tofile(out / "hidden.bin")
+    torch.stack([hidden[f"layer.{l}"] for l in range(len(hidden))]).numpy().astype(np.float32).tofile(out / "hidden.bin")
     shutil.rmtree(hf_dir)
-    sys.exit()
+    if not SMALL_GRADS:
+        sys.exit()
 loss = torch.nn.functional.cross_entropy(logits[:-1], ids[0, 1:])
 loss.backward()
 
@@ -130,14 +139,15 @@ grads = {}
 for name, p in model.named_parameters():
     g = gguf_name(name)
     # The GGUF must hold exactly the weights these gradients belong to
-    if not np.array_equal(np.asarray(stored[g].data).reshape(-1), p.detach().numpy().reshape(-1)):
+    if not np.array_equal(np.asarray(stored[g].data).reshape(-1), p.detach().float().numpy().reshape(-1)):
         raise SystemExit(f"{name}: {g} in the GGUF has other values")
     if p.grad is None or float(p.grad.abs().max()) == 0.0:
         raise SystemExit(f"{name}: no gradient")
-    grads[g] = p.grad.contiguous()
+    grads[g] = p.grad.float().contiguous()
 left = [n for n in stored if n not in grads and n != "rope_freqs.weight" and "layer_output_scale" not in n]
 if left:
     raise SystemExit(f"GGUF tensors without a gradient: {left}")
 save_file(grads, out / "grads.safetensors", metadata={"loss": repr(loss.item())})
-save_file(hidden, out / "hidden.safetensors")
+if not SMALL:
+    save_file(hidden, out / "hidden.safetensors")
 print(f"loss {loss.item():.6f}, {len(grads)} gradients, {len(hidden)} layer outputs")
