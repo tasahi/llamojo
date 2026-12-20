@@ -124,3 +124,12 @@ from .micro_arch import (
     numa_pin_thread,
     numa_node_count,
 )
+from .gpu import (
+    gpu_is_available,
+    resolve_n_gpu_layers,
+    GPUScratchpad,
+    GPULayerWeights,
+    GPUModelWeights,
+    gpu_gemm,
+    gpu_apply_softcap_and_topk,
+)

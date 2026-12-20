@@ -49,6 +49,8 @@ from .gguf import (
 from .kv_cache import LlamaKVCache, LlamaKVCell
 from .lora import llama_lora_adapter, compute_lora_delta
 from .backend import (
+    gpu_is_available,
+    resolve_n_gpu_layers,
     simd_info,
     isa_info,
     SIMD_WIDTH,
@@ -94,6 +96,7 @@ struct llama_model(Movable):
     var pad_token_id: llama_token
     var n_params: UInt64
     var total_bytes: UInt64
+    var n_gpu_layers_active: Int
     var token_embd: BytePtr
     var token_embd_type: UInt32
     var output_norm: FloatPtr
@@ -291,6 +294,7 @@ struct llama_model(Movable):
             self.layers.append(lw^)
 
         self.gguf = gguf^
+        self.n_gpu_layers_active = resolve_n_gpu_layers(params.n_gpu_layers, config.n_layers)
         self.config = config^
         self.params = params
 
@@ -330,6 +334,7 @@ struct llama_model(Movable):
         self.per_layer_proj_norm = null_ptr[Float32]()
 
         self.layers = layers^
+        self.n_gpu_layers_active = resolve_n_gpu_layers(params.n_gpu_layers, config.n_layers)
         self.config = config^
         self.params = params
 
@@ -693,8 +698,8 @@ def llama_supports_mlock() -> Bool:
 
 @always_inline
 def llama_supports_gpu_offload() -> Bool:
-    """ Return False on pure-CPU builds."""
-    return False
+    """ Return True when a Mojo-supported GPU accelerator is available."""
+    return gpu_is_available()
 
 def llama_print_system_info() -> String:
     """ Return human-readable runtime ISA and memory capabilities string."""

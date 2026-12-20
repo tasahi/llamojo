@@ -13,6 +13,8 @@ Features:
 - Exact llama.h API: llama_kv_cache_clear, llama_kv_cache_seq_rm, seq_cp, seq_keep, seq_add
 """
 
+from std.collections import List
+from max.gpu.host import DeviceContext, DeviceBuffer
 from std.memory import Pointer, unsafe_memset_zero, unsafe_memcpy
 from std.memory.alloc import unsafe_alloc
 
@@ -419,3 +421,70 @@ struct LlamaKVCache(Movable):
             if self.has_paged:
                 self.page_table.deinit_storage()
             self.allocated = False
+
+
+struct GPUKVCache(Movable):
+    """ Device-resident KV cache mirroring `LlamaKVCache` with shared-KV layer support."""
+    var max_ctx: Int
+    var n_layers: Int
+    var n_kv_heads: Int
+    var head_dim: Int
+    var kv_dim: Int
+    var n_layer_kv: Int
+    var shared_kv_layers: Int
+    var allocated: Bool
+    var k_dev: List[DeviceBuffer[DType.float32]]
+    var v_dev: List[DeviceBuffer[DType.float32]]
+
+    def __init__(out self):
+        """ Initialize an empty unallocated `GPUKVCache`."""
+        self.max_ctx = 0
+        self.n_layers = 0
+        self.n_kv_heads = 0
+        self.head_dim = 0
+        self.kv_dim = 0
+        self.n_layer_kv = 0
+        self.shared_kv_layers = 0
+        self.allocated = False
+        self.k_dev = List[DeviceBuffer[DType.float32]]()
+        self.v_dev = List[DeviceBuffer[DType.float32]]()
+
+    def allocate(
+        mut self,
+        ctx: DeviceContext,
+        max_ctx: Int,
+        n_layers: Int,
+        n_kv_heads: Int,
+        head_dim: Int,
+        shared_kv_layers: Int = 0,
+    ) raises:
+        """ Allocate device K/V buffers sized to `[n_layer_kv, max_ctx, kv_dim]`."""
+        self.max_ctx = max(1, max_ctx)
+        self.n_layers = max(1, n_layers)
+        self.n_kv_heads = max(1, n_kv_heads)
+        self.head_dim = max(1, head_dim)
+        self.kv_dim = self.n_kv_heads * self.head_dim
+        self.shared_kv_layers = shared_kv_layers
+        self.n_layer_kv = (
+            self.n_layers - shared_kv_layers
+            if (shared_kv_layers > 0 and shared_kv_layers < self.n_layers)
+            else self.n_layers
+        )
+        var total_floats = self.n_layer_kv * self.max_ctx * self.kv_dim
+        self.k_dev.clear()
+        self.v_dev.clear()
+        self.k_dev.append(ctx.enqueue_create_buffer[DType.float32](total_floats))
+        self.v_dev.append(ctx.enqueue_create_buffer[DType.float32](total_floats))
+        self.allocated = True
+
+    @always_inline
+    def get_reused_layer(self, layer: Int, is_swa: Bool) -> Int:
+        """ Map a layer index to its backing physical KV storage layer on device."""
+        if self.shared_kv_layers <= 0 or layer < self.n_layer_kv:
+            return layer
+        return self.n_layer_kv - (2 if is_swa else 1)
+
+    @always_inline
+    def has_own_kv(self, layer: Int) -> Bool:
+        """ Return True if `layer` computes and stores its own KV projection."""
+        return self.shared_kv_layers <= 0 or layer < self.n_layer_kv

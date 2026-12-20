@@ -11,6 +11,7 @@ entries:
   - llama_cpp_pure_mojo_study.md
   - ggml_relationship.md
   - quantization.md
+  - gpu_inference_backend_plan.md
   - dual_library_architecture.md
   - gojo_llamojo_consistency_analysis.md
   - ggojo_integration_gaps.md
@@ -60,6 +61,7 @@ Core system design, memory management, GGUF parsing, transformer forward passes,
 | [**libllama / llama.cpp Architectural Study**](./llama_cpp_pure_mojo_study.md) | `concept` | Completed | In-depth analysis of upstream `llama.cpp` mechanisms and the feasibility of pure-Mojo kernel re-implementations. |
 | [**GGML Relationship & Emulation Study**](./ggml_relationship.md) | `concept` | Completed | Deep dive clarifying why `llamojo` runs pure Mojo without linking or depending on external C++ GGML binaries. |
 | [**GGUF Quantizer**](./quantization.md) | `reference` | Completed | Formats `llama_model_quantize` writes, what happens to each tensor, and the checks against ggml's reference code. Lists the older files that must be made again. |
+| [**GPU Inference Backend Plan**](./gpu_inference_backend_plan.md) | `design` | Completed | Portable Mojo GPU inference backend for Gemma 4 (`DeviceContext`, `mma.sync` kernels, device KV cache, `llama_decode_layers`) targeting Colab L4 (`sm_89`) and scaling to G4 (`sm_120`). |
 
 ---
 

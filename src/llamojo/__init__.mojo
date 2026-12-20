@@ -47,8 +47,14 @@ from .kv_cache import (
     LlamaKVCell,
     PageTable,
     LlamaKVCache,
+    GPUKVCache,
 )
 from .backend import (
+    gpu_is_available,
+    resolve_n_gpu_layers,
+    GPUScratchpad,
+    GPULayerWeights,
+    GPUModelWeights,
     has_avx512f,
     has_avx512vnni,
     has_avx2,
